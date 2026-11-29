@@ -85,7 +85,7 @@ def test_selects_current_formats_and_accepts_future_advertised_versions(ready, p
     assert negotiate_submission(ready, field, "bem_field") == {"protocol_version": 1, "field_array_schema_version": 1}
 
 
-@pytest.mark.parametrize("backend", ["cpu", "cuda", "rocm"])
+@pytest.mark.parametrize("backend", ["cpu", "cuda", "rocm", "metal"])
 def test_gradient_field_requires_explicit_backend_capability(ready, backend):
     ready["backends"][backend] = {"available": True}
     field = {

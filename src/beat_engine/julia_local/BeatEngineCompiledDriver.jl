@@ -4120,16 +4120,24 @@ function retained_bem_field_evaluation_cache(
     mesh = BoundaryMesh(vertices, faces, ones(Int, length(faces)))
     rule = triangle_rule(T, quadrature_order)
     cpu_cache = build_field_evaluation_cache(mesh, rule; symmetry_mode=symmetry)
-    field_cache = if backend == :cuda
+    # Retained gradients from Metal solves use the host evaluator at the requested
+    # precision. Record the actual cache owner so eviction releases device caches only.
+    cache_backend = if backend == :metal && quantity == "pressure_gradient_v1"
+        BeatEngineCore.metal_module().functional() || error("Metal field evaluation requires a functional Metal device.")
+        :cpu
+    else
+        backend
+    end
+    field_cache = if cache_backend == :cuda
         build_cuda_field_evaluation_cache(cpu_cache)
-    elseif backend == :rocm
+    elseif cache_backend == :rocm
         build_rocm_field_evaluation_cache(cpu_cache)
-    elseif backend == :metal
+    elseif cache_backend == :metal
         build_metal_field_evaluation_cache(cpu_cache)
     else
         cpu_cache
     end
-    entry = (mesh=mesh, field_cache=field_cache, backend=backend)
+    entry = (mesh=mesh, field_cache=field_cache, backend=cache_backend)
     BEM_FIELD_EVALUATION_CACHES[cache_key] = entry
     push!(BEM_FIELD_EVALUATION_CACHE_ORDER, cache_key)
     while length(BEM_FIELD_EVALUATION_CACHE_ORDER) > MAX_BEM_FIELD_EVALUATION_CACHES
@@ -4154,7 +4162,6 @@ function evaluate_bem_field_request_impl(request, request_path)
     quantity = String(get(request, "field_quantity", "pressure"))
     quantity in ("pressure", "pressure_gradient_v1") || error("Unsupported BEM field quantity: $quantity")
     if quantity == "pressure_gradient_v1"
-        backend in (:cpu, :cuda, :rocm) || error("BEM pressure gradients require CPU, CUDA, or ROCm.")
         Int(get(request, "quadrature_order", 4)) == 4 || error("BEM gradients require fourth-order quadrature.")
     end
     retained = retained_bem_field_evaluation_cache(request, request_path, FloatType, backend, symmetry)
@@ -4199,8 +4206,8 @@ function evaluate_bem_field_request_impl(request, request_path)
     field_cache = retained.field_cache
     wavenumber = FloatType(2pi) * frequency_hz / sound_speed
     if quantity == "pressure_gradient_v1"
-        evaluator = backend == :cpu ? BeatEngineCore.evaluate_galerkin_field_gradient_cpu :
-            backend == :rocm ? BeatEngineCore.evaluate_galerkin_field_gradient_rocm :
+        evaluator = retained.backend == :cpu ? BeatEngineCore.evaluate_galerkin_field_gradient_cpu :
+            retained.backend == :rocm ? BeatEngineCore.evaluate_galerkin_field_gradient_rocm :
             BeatEngineCore.evaluate_galerkin_field_gradient_cuda
         return evaluator(points, mesh, pressure, normal_derivative, wavenumber, field_cache; symmetry_mode=symmetry)
     end
@@ -4246,7 +4253,7 @@ include(joinpath(@__DIR__, "worker_backend_availability.jl"))
 
 function worker_ready_announcement()
     ready = worker_ready(worker_backend_availability())
-    ready["field_quantities"] = Dict(backend => ["pressure", "pressure_gradient_v1"] for backend in ("cpu", "cuda", "rocm"))
+    ready["field_quantities"] = Dict(backend => ["pressure", "pressure_gradient_v1"] for backend in ("cpu", "cuda", "rocm", "metal"))
     ready["compiled_worker"] = COMPILED_WORKER_LOAD[]
     ready["worker_cleanup_policies"] = ["aggressive", "cuda_reuse"]
     push!(ready["operations"], "reclaim")
