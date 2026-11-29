@@ -65,6 +65,7 @@ if backend == "rocm":
         )
 if backend == "metal":
     for test in (
+        "metal_coupled_feature_tests.jl",
         "metal_host_tests.jl",
         "metal_near_correction_tests.jl",
         "metal_field_gradient_worker_tests.jl",
