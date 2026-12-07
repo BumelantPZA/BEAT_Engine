@@ -1,0 +1,45 @@
+# Exterior scattering from rigid and porous patches
+
+## Scope and evidence
+
+A stationary, closed, outward-oriented surface in one unbounded air region is sufficient for the first diffuser. Give independent incident plane waves their own excitation columns and return complex scattered pressure at specified receiver coordinates. CPU and CUDA already provide the required Helmholtz operators and receiver kernels. The standalone study exercises them without changing the released worker.
+
+The existing `continuous_incident_fields` audit provides a precedent for incident Cauchy data. Its two fixed monopoles, positive-time convention and coupled-speaker termination belong to that audit. In the exterior request path, `exterior_excitations` expects moving-source ports or the separate transducer route. The Miki boundary parser currently builds a **bounded-domain FEM** wall contribution.
+
+## Boundary condition and field convention
+
+Reuse `BeatEngineCoupled.miki_rigid_backed_surface_admittance` directly. It returns dimensional admittance Y in m/(Pa s), handles both engine phasors and checks passivity. Supply the exterior region's sound speed and density, frequency, absorber depth and flow resistivity. Apply Y locally to total pressure. Local incidence follows from solving the wave equation on the curved surface. Applying the aperture model's extra angle-dependent reflection factor here would count incidence twice.
+
+For BEAT's nodal pressure (P1) and one normal derivative per triangular face (DP0), let C map nodal **total** pressure to total normal derivative. Each porous row has three entries equal to `-neumann_scale(rho, omega) * Y / 3`; rigid rows are zero. The minus sign converts inward material velocity to the mesh normal pointing into the fluid. For a unit-amplitude plane wave with propagation direction d, sample incident pressure at nodes and integrate its directional normal derivative over each face.
+
+With outgoing operators satisfying A p = B q, the scattered-field formulation is
+
+    g = C p_inc - q_inc
+    (A - B C) p_scat = B g
+    q_scat = C p_scat + g
+
+Run the existing exterior receiver evaluator on the **scattered** traces. For a total-field request add incident pressure analytically at the receiver. Returning total pressure to FORMA's diffusion metric would introduce the direct incident wave into the directional distribution.
+
+## Reference checks
+
+Run from the repository root with the matching instantiated Julia environment:
+
+    julia --threads=4 --project=src/beat_engine/julia_local src/beat_engine/julia_local/scripts/qualify_exterior_scattering.jl
+    julia --threads=4 --project=src/beat_engine/julia_cuda src/beat_engine/julia_local/scripts/qualify_exterior_scattering.jl --cuda
+
+An optional final argument selects a small Gmsh 2.2 surface **in metres** with physical tags 1 (rigid) and 2 (test patch). The gate compares an all-rigid control with the same mesh carrying a 0.1 m Miki treatment at 19,000 Pa s/m². It runs two incident directions and three receivers at 350, 1000 and 2500 Hz. Its CUDA route assembles the operators, solves the modified system and evaluates receivers on the device. Incident samples and the face map are prepared on the host. The dense face map is for small fixtures.
+
+On a GeForce RTX 2080 Ti, the repository's closed exterior fixture produced relative CPU/CUDA differences below 4e-15 in Float64 (norm over complex receiver fields). The two CPU phasors agreed under conjugation. These checks establish backend consistency. A separate 0.1 m sphere tests the underlying physics against an analytical solution for uniform rigid or Miki treatment. At 1 kHz, refining 320 to 1280 triangles reduced relative complex backscatter error from 7.7% to 2.0% (rigid) and from 12.7% to 3.2% (Miki).
+
+A second run used FORMA's actual flat diffuser generator (0.2 × 0.2 × 0.1 m, 2 × 2 cells, 1,234 nodes and 2,464 triangles). CPU/CUDA relative complex differences were below 5e-15. With normal incidence and a receiver at (0, 0, 1) m, the 1 kHz scattered pressure was 0.08838 + 0.05366i Pa for the all-rigid control and 0.02380 + 0.05779i Pa for the porous checkerboard. The panel and receiver positions were identical in both runs.
+
+To reproduce the sphere targets use the negative-time expansion in Legendre polynomials. At radius a the scattered coefficient of degree n is
+`-(k*j_n'(ka) - beta*j_n(ka)) / (k*h_n'(ka) - beta*h_n(ka))`
+where h is the first-kind spherical Hankel function and beta is zero or `-i*rho*omega*Y`. Multiply by `(2n+1)*i^n*h_n(kr)*P_n(cos(theta))` and sum degrees 0 through 34. The gate uses r = 1 m, theta = pi, c = 343 m/s, rho = 1.21 kg/m³ and a 1 Pa incident wave. A finite flat panel is useful as a same-footprint control. Its reflected pressure is not the infinite-wall reflection coefficient because its edges diffract.
+
+## Changes to ship
+
+1. **Wire contract.** Introduce a versioned exterior incident-plane-wave excitation with a finite unit propagation vector, reference point and pressure amplitude in Pa. Define scattered versus total pressure explicitly and preserve the existing excitation-by-observation array. Reuse the tagged wall treatment fields `model`, `thickness_m` and `flow_resistivity_pa_s_per_m2`. Validate tags, inputs, supported combinations and backend capability in the Python contract and Julia driver. Advertise support at worker startup. Start with full meshes, symmetry off, stationary rigid or Miki boundaries and no driven components.
+2. **CPU assembly.** Use the dense reference to check the direct Burton–Miller path. At each trial face distribute its B coefficient into the three local pressure columns for the Robin term and accumulate B g into each incident column. Include singular and identity terms. Factor once per frequency. Cache geometry and receiver data across the sweep.
+3. **CUDA assembly.** Apply the same update in device regular, singular and identity assembly, including row scaling. Preserve the existing multi-RHS solve and cancellation/cleanup paths. Check Float32 and Float64, both phasors and complex receivers against CPU. For a 1 m FORMA seed mesh with 14,690 pressure nodes and 29,376 faces, A alone costs 1.61 GiB and B another 3.22 GiB in complex Float32. The dense research face map alone costs another 3.22 GiB before any other operators or LU workspace. Use the fused or memory-bounded path for production and account for actual peak allocation before accepting the run.
+4. **Worker and client qualification.** Exercise the normal worker transport, multi-frequency streaming, output axes, capability rejection and memory failures. Test a flat all-rigid panel, the identical checkerboard with porous patches and a curved candidate, then refine the mesh and receiver sampling. FORMA currently pins BEAT 0.7.0. After a qualified engine release, update the pin separately and have the diffuser build requests, decode complex pressure and score the same-footprint reference. Keep receiver distance explicit, or implement a qualified far-field output, before comparing angular diffusion to the aperture estimate. A receiver direction alone does not specify a finite observation point.
