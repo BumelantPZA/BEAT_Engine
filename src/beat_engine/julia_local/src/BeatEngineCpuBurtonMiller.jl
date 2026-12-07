@@ -317,7 +317,8 @@ function assemble_burton_miller_neumann_system_cpu(
     size(q_host, 1) == dp0_space.global_dof_count ||
         error("Fused CPU Burton-Miller assembly needs one Neumann row per DP0 dof.")
     loads = Complex{T}.(q_host)
-    q_complex = isnothing(robin_weights) ? loads : RobinFaceLoads(loads, robin_weights)
+    weights_per_node = isnothing(robin_weights) ? nothing : convert(Vector{Complex{T}}, robin_weights)
+    q_complex = isnothing(weights_per_node) ? loads : RobinFaceLoads(loads, weights_per_node)
     drive_count = size(q_complex, 2)
 
     indices = cpu_cache === nothing ? collect(element_indices) : cpu_cache.indices
@@ -474,7 +475,7 @@ function assemble_burton_miller_neumann_system_cpu(
                         rhs[row, drive] += b * loads[f, drive]
                     end
                     for (j, col) in enumerate(nodes)
-                        lhs[row, col] += area * mass[i,j] / 2 - b * robin_weights[f]
+                        lhs[row, col] += area * mass[i,j] / 2 - b * weights_per_node[f]
                     end
                 end
             end
