@@ -23,6 +23,7 @@ using .BeatEngineInterfaceVelocity
 include(joinpath(@__DIR__, "src", "BeatEngineInterfaceRadiation.jl"))
 using .BeatEngineInterfaceRadiation
 include(joinpath(@__DIR__, "exterior_rhs_policy.jl"))
+include(joinpath(@__DIR__, "exterior_scattering.jl"))
 
 include(joinpath(@__DIR__, "continuous_speaker_rom.jl"))
 
@@ -987,7 +988,7 @@ function parse_field_output_points(outputs, ::Type{T}) where {T<:AbstractFloat}
     points_by_output = Dict{String,Vector{SVector{3,T}}}()
     for output in outputs
         quantity = String(output["quantity"])
-        quantity in ("exterior_pressure", "interface_radiated_pressure") || continue
+        quantity in ("exterior_pressure", "interface_radiated_pressure", BeatEngineContract.scattering_pressures...) || continue
         raw_points = get(get(output, "options", Dict{String,Any}()), "points_m", Any[])
         isempty(raw_points) && error(quantity == "exterior_pressure" ?
             "exterior_pressure output requires options.points_m." :
@@ -1071,6 +1072,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
     precision_name = lowercase(String(get(options, "precision", "float32")))
     FloatType = precision_name == "float64" ? Float64 : precision_name == "float32" ? Float32 :
                 error("Exterior precision must be float32 or float64.")
+    scattering = any(c["kind"] == "incident_plane_wave" for c in components)
     has_transducers = any(component["kind"] == "electrodynamic_transducer" for component in components)
     backend = Symbol(lowercase(String(get(options, "bem_backend", "cpu"))))
     backend in (:cpu, :cuda, :rocm, :metal) || error("Exterior BEM backend must be cpu, cuda, rocm, or metal.")
@@ -1122,7 +1124,11 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
         system, excitation_port_ids, boundaries, bem_domain, mesh, unbounded_region, symmetry_mode,
         symmetry_tolerance=symmetry_tolerance,
     ) : nothing
-    excitations = has_transducers ? lumped.basis : exterior_excitations(
+    scattering && validate_scatterer(mesh)
+    treatments = Dict(bem_domain.boundary_tag_by_id[b["id"]] => b["parameters"]["wall_impedance"]
+        for b in boundaries if haskey(b["parameters"], "wall_impedance") && scattering)
+    excitations = scattering ? scattering_waves(system, excitation_port_ids, FloatType) :
+        has_transducers ? lumped.basis : exterior_excitations(
         excitation_port_ids,
         (ports=port_objects, items=components),
         boundaries,
@@ -1138,10 +1144,10 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
     singular_order = Int(get(options, "singular_order", 4))
     base_rule = triangle_rule(FloatType, base_order)
     singular_cache = build_singular_correction_cache(mesh, singular_order)
-    identity_p1_p1 = direct_cuda_assembly ? nothing : assemble_l2_identity_matrix(
+    identity_p1_p1 = direct_cuda_assembly || scattering ? nothing : assemble_l2_identity_matrix(
         mesh, p1_space, dp0_space, base_rule, :p1, :p1; symmetry_mode=symmetry_mode,
     )
-    identity_p1_dp0 = direct_cuda_assembly ? nothing : assemble_l2_identity_matrix(
+    identity_p1_dp0 = direct_cuda_assembly || scattering ? nothing : assemble_l2_identity_matrix(
         mesh, p1_space, dp0_space, base_rule, :p1, :dp0; symmetry_mode=symmetry_mode,
     )
     cpu_field_cache = build_field_evaluation_cache(mesh, base_rule; symmetry_mode=symmetry_mode)
@@ -1293,7 +1299,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
             rule = backend in (:cpu, :rocm) ? get!(rule_cache, selection.order) do
                 triangle_rule(FloatType, selection.order)
             end : base_rule
-            selected_identity = backend == :cpu ? get!(identity_cache, selection.order) do
+            selected_identity = backend == :cpu && !scattering ? get!(identity_cache, selection.order) do
                 (
                     assemble_l2_identity_matrix(
                         mesh, p1_space, dp0_space, rule, :p1, :p1; symmetry_mode=symmetry_mode,
@@ -1328,9 +1334,15 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
                 selected_device_cache = selected_cache.device_cache
                 selected_device_identity_cache = selected_cache.device_identity_cache
             end
-            neumann_values = has_transducers ?
-                exterior_basis_neumann_values(mesh, excitations, density, omega, lumped.operators) :
-                [exterior_neumann(mesh, excitation, density, omega) for excitation in excitations]
+            robin_weights = nothing
+            if scattering
+                robin_weights, neumann_values = scattering_loads(
+                    mesh, excitations, treatments, frequency_hz, sound_speed, density, omega, wavenumber)
+            else
+                neumann_values = has_transducers ?
+                    exterior_basis_neumann_values(mesh, excitations, density, omega, lumped.operators) :
+                    [exterior_neumann(mesh, excitation, density, omega) for excitation in excitations]
+            end
             operators = nothing
             metal_solve_method = :lu
             exterior_rhs = nothing
@@ -1339,7 +1351,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
                 assembly_started = time_ns()
                 cpu_direct_system = assemble_burton_miller_neumann_system_cpu(
                     mesh, p1_space, dp0_space, reduce(hcat, neumann_values), wavenumber, rule;
-                    identity_p1_p1=selected_identity[1], identity_p1_dp0=selected_identity[2],
+                    identity_p1_p1=selected_identity[1], identity_p1_dp0=selected_identity[2], robin_weights,
                     singular_order=singular_order, singular_cache=singular_cache,
                     cpu_cache=selected_cpu_cache, symmetry_mode=symmetry_mode,
                     regular_kernel=cpu_regular_kernel, singular_kernel=cpu_singular_kernel,
@@ -1353,7 +1365,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
             elseif direct_cuda_assembly
                 pressures, assembly_s, solve_s, exterior_rhs = solve_exterior_direct_cuda(
                     mesh, p1_space, dp0_space, neumann_values, wavenumber, rule;
-                    rhs_mode=exterior_rhs_requested_mode,
+                    rhs_mode=exterior_rhs_requested_mode, robin_weights,
                     device_cache=device_cache,
                     singular_cache=singular_cache,
                     device_singular_cache=device_singular_cache,
@@ -1425,6 +1437,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
                 end
                 solve_s = (time_ns() - solve_started) / 1.0e9
             end
+            scattering && scattered_flux!(neumann_values, pressures, robin_weights, mesh)
             basis_pressures = pressures
             network_solution = nothing
             if has_transducers
@@ -1447,7 +1460,18 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
             fields_by_excitation = [Dict{String,Any}() for _ in pressures]
             for output in outputs
                 quantity = String(output["quantity"])
-                if quantity == "exterior_pressure"
+                if quantity in BeatEngineContract.scattering_pressures
+                    field_started = time_ns()
+                    points = field_points_by_output[String(output["id"])]
+                    values = map(pressures, neumann_values, excitations) do p, q, wave
+                        field = exterior_field(points, mesh, p, q, wavenumber, selected_field_cache, backend;
+                            cpu_kernel=exterior_cpu_field_kernel(backend))
+                        quantity == "exterior_total_pressure" ?
+                            field .+ [incident_pressure(x, wave, outgoing_wavenumber(wavenumber)) for x in points] : field
+                    end
+                    push!(quantities, quantity_wire(output, rows(values, FloatType), "Pa", ["excitation", "observation"]))
+                    field_s += (time_ns() - field_started) / 1.0e9
+                elseif quantity == "exterior_pressure"
                     field_started = time_ns()
                     values = Vector{Vector{Complex{FloatType}}}()
                     for (fields, pressure, neumann) in zip(fields_by_excitation, pressures, neumann_values)
@@ -1540,7 +1564,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
                 "precision" => precision_name,
                 "bem_backend" => String(backend),
                 "symmetry" => String(symmetry_mode),
-                "formulation" => "exterior_burton_miller_neumann",
+                "formulation" => scattering ? "exterior_burton_miller_scattering_v1" : "exterior_burton_miller_neumann",
                 "burton_miller_assembly" => assembly_mode,
                 "cpu_regular_kernel" => backend == :cpu ? String(cpu_regular_kernel) : nothing,
                 "cpu_singular_kernel" => backend == :cpu ? String(cpu_singular_kernel) : nothing,

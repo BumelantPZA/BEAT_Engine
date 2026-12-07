@@ -131,7 +131,68 @@ def _source_profile_version(system: dict) -> None:
             )
 
 
+SCATTERING_PRESSURES = {"exterior_scattered_pressure", "exterior_total_pressure"}
+
+
+def _scattering_system(system: dict) -> bool:
+    components = system["components"]
+    active = any(c["kind"] == "incident_plane_wave" for c in components)
+    for c in components:
+        if (c["kind"] == "incident_plane_wave") == bool(c["boundary_ids"]):
+            _fail("component.boundary_ids", "plane waves have no attached boundary; driven components require one")
+    if not active:
+        if any(p["kind"] == "incident_pressure" for p in system["excitation_ports"]):
+            _fail("port.kind", "incident_pressure requires an incident_plane_wave")
+        return False
+    if (
+        system["contract_version"] != 3
+        or len(system["regions"]) != 1
+        or system["regions"][0]["kind"] != "unbounded_air"
+        or system["interfaces"]
+    ):
+        _fail("compiled_system", "plane waves require contract 3 and a single exterior region")
+    for c in components:
+        if c["kind"] != "incident_plane_wave":
+            _fail("component.kind", "plane waves require stationary scatterers")
+        params = c["parameters"]
+        _validate(params, _schema()["$defs"]["scattering_wave"], "component.parameters")
+        if not math.isclose(math.hypot(*params["direction"]), 1, abs_tol=1e-6):
+            _fail("component.direction", "expected a unit propagation vector")
+    if any(p["kind"] != "incident_pressure" for p in system["excitation_ports"]):
+        _fail("port.kind", "plane waves require incident_pressure ports")
+    groups = set()
+    for boundary in system["boundaries"]:
+        group = boundary["group"]
+        key = group["mesh_id"], group["tag"]
+        params = boundary["parameters"]
+        if key in groups or boundary["kind"] != "rigid" or set(params) - {"wall_impedance"}:
+            _fail("boundary", "expected a unique stationary rigid or Miki surface group")
+        groups.add(key)
+        if "wall_impedance" in params:
+            _validate(params["wall_impedance"], _schema()["$defs"]["scattering_wall"], "boundary.wall_impedance")
+    return True
+
+
+def _scattering_outputs(request: dict) -> None:
+    active = any(c["kind"] == "incident_plane_wave" for c in request["compiled_system"]["components"])
+    options = request["solver_options"]
+    if active and (
+        options.get("bem_backend", "cpu") not in ("cpu", "cuda")
+        or options.get("symmetry", "off") != "off"
+        or options.get("burton_miller_assembly", "direct_system") != "direct_system"
+    ):
+        _fail("solver_options", "scattering requires direct CPU or CUDA assembly with symmetry off")
+    for output in request["outputs"]:
+        if active != (output["quantity"] in SCATTERING_PRESSURES):
+            _fail("outputs.quantity", "plane waves require explicit scattered or total pressure outputs")
+        if active:
+            if output["target_ids"]:
+                _fail("outputs.target_ids", "scattering receivers are specified by points_m")
+            _validate(output["options"], _schema()["$defs"]["scattering_receivers"], "output.options")
+
+
 def _component_support(system: dict) -> None:
+    _scattering_system(system)
     exterior = not any(region["kind"] == "bounded_air" for region in system["regions"])
     for component in system["components"]:
         path = f"compiled_system.components.{component['id']}"
@@ -276,4 +337,5 @@ def validate_solve_request(raw: dict) -> None:
         "request.excitation_port_ids",
     )
     _unique([output["id"] for output in raw["outputs"]], "request.outputs")
+    _scattering_outputs(raw)
     _impedance_outputs(raw)

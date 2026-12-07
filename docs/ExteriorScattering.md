@@ -37,7 +37,9 @@ To reproduce the sphere targets use the negative-time expansion in Legendre poly
 `-(k*j_n'(ka) - beta*j_n(ka)) / (k*h_n'(ka) - beta*h_n(ka))`
 where h is the first-kind spherical Hankel function and beta is zero or `-i*rho*omega*Y`. Multiply by `(2n+1)*i^n*h_n(kr)*P_n(cos(theta))` and sum degrees 0 through 34. The gate uses r = 1 m, theta = pi, c = 343 m/s, rho = 1.21 kg/m³ and a 1 Pa incident wave. A finite flat panel is useful as a same-footprint control. Its reflected pressure is not the infinite-wall reflection coefficient because its edges diffract.
 
-## Changes to ship
+## Design requirements recorded during the feasibility study
+
+The CPU and CUDA worker implementation is available in [BEAT Engine 0.12.0](releases/0.12.0.md). The list below records the original design and the downstream FORMA work.
 
 1. **Wire contract.** Introduce a versioned exterior incident-plane-wave excitation with a finite unit propagation vector, reference point and pressure amplitude in Pa. Define scattered versus total pressure explicitly and preserve the existing excitation-by-observation array. Reuse the tagged wall treatment fields `model`, `thickness_m` and `flow_resistivity_pa_s_per_m2`. Validate tags, inputs, supported combinations and backend capability in the Python contract and Julia driver. Advertise support at worker startup. Start with full meshes, symmetry off, stationary rigid or Miki boundaries and no driven components.
 2. **CPU assembly.** Use the dense reference to check the direct Burton–Miller path. At each trial face distribute its B coefficient into the three local pressure columns for the Robin term and accumulate B g into each incident column. Include singular and identity terms. Factor once per frequency. Cache geometry and receiver data across the sweep.
