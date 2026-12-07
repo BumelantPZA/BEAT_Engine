@@ -95,6 +95,11 @@ def negotiate_submission(info: dict, request: dict, operation: str) -> dict:
         return command
     if operation == "solve":
         validate_solve_request(request)
+        if any(c["kind"] == "incident_plane_wave" for c in request["compiled_system"]["components"]):
+            backend = request["solver_options"].get("bem_backend", "cpu")
+            _require(
+                backend in info.get("exterior_scattering_v1", []), f"exterior scattering v1 is unavailable on {backend}"
+            )
         if any("mesh_data" in mesh for mesh in request["compiled_system"]["meshes"]):
             _require(1 in contracts.get("mesh_data", []), "mesh_data version 1 is unavailable; update BEAT Engine.")
         for name, version in (

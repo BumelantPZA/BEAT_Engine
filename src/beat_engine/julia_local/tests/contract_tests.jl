@@ -135,7 +135,12 @@ end
     @test info["protocol"]["version"] == 1
     @test info["contracts"]["system_request"] == [1]
     @test info["contracts"]["compiled_system"] == [1, 2, 3]
-    @test info["exterior_component_kinds"] == ["ideal_velocity_source", "electrodynamic_transducer"]
+    @test info["exterior_component_kinds"] == ["incident_plane_wave", "ideal_velocity_source", "electrodynamic_transducer"]
+    @test info["exterior_scattering_v1"] == ["cpu", "cuda"]
+    wave = JSON.parsefile(joinpath(@__DIR__, "..", "..", "beat_contract", "example-scattering-request.json"))
+    @test validate_system_request(wave) === nothing
+    wave["compiled_system"]["components"][1]["parameters"]["direction"] = [0,0,-2]
+    @test_throws ErrorException validate_system_request(wave)
     @test info["contracts"]["system_result"] == [2]
     @test "radiation_impedance_matrix" in info["optional_output_quantities"]
     @test info["runtime"]["julia_version"] == string(VERSION)

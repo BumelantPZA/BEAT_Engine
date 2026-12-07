@@ -137,6 +137,51 @@ function source_profile_version(system)
     return nothing
 end
 
+const scattering_pressures = ("exterior_scattered_pressure", "exterior_total_pressure")
+function scattering_contract(request)
+    system = request["compiled_system"]
+    components = system["components"]
+    active = any(c["kind"] == "incident_plane_wave" for c in components)
+    for c in components
+        (c["kind"] == "incident_plane_wave") == isempty(c["boundary_ids"]) ||
+            fail("component.boundary_ids", "only plane waves have no attached boundary")
+    end
+    for port in system["excitation_ports"]
+        (port["kind"] == "incident_pressure") == active || fail("port.kind", "incompatible incident pressure port")
+    end
+    if active
+        system["contract_version"] == 3 && length(system["regions"]) == 1 &&
+            only(system["regions"])["kind"] == "unbounded_air" && isempty(system["interfaces"]) ||
+            fail("compiled_system", "plane waves require contract 3 and a single exterior region")
+        for c in components
+            c["kind"] == "incident_plane_wave" || fail("component.kind", "plane waves require stationary scatterers")
+            params = c["parameters"]
+            validate(params, SCHEMA["\$defs"]["scattering_wave"], "component.parameters")
+            abs(hypot(params["direction"]...) - 1) <= 1e-6 || fail("direction", "expected unit propagation vector")
+        end
+        groups = Set()
+        for b in system["boundaries"]
+            key = (b["group"]["mesh_id"], b["group"]["tag"])
+            params = b["parameters"]
+            !(key in groups) && b["kind"] == "rigid" && all(==("wall_impedance"), keys(params)) ||
+                fail("boundary", "expected a unique stationary rigid or Miki surface group")
+            push!(groups, key)
+            haskey(params, "wall_impedance") && validate(params["wall_impedance"], SCHEMA["\$defs"]["scattering_wall"], "boundary.wall_impedance")
+        end
+        options = request["solver_options"]
+        get(options, "bem_backend", "cpu") in ("cpu", "cuda") && get(options, "symmetry", "off") == "off" &&
+            get(options, "burton_miller_assembly", "direct_system") == "direct_system" ||
+            fail("solver_options", "scattering requires direct CPU or CUDA assembly with symmetry off")
+    end
+    for output in request["outputs"]
+        active == (output["quantity"] in scattering_pressures) || fail("output.quantity", "plane waves require explicit scattered or total pressure")
+        if active
+            isempty(output["target_ids"]) || fail("output.target_ids", "scattering receivers are specified by points_m")
+            validate(output["options"], SCHEMA["\$defs"]["scattering_receivers"], "output.options")
+        end
+    end
+end
+
 function component_support(system)
     exterior = !any(region["kind"] == "bounded_air" for region in system["regions"])
     for component in system["components"]
@@ -236,6 +281,7 @@ function validate_system_request(request)
     component_support(request["compiled_system"])
     references(request["excitation_port_ids"], Dict(port["id"] => port for port in request["compiled_system"]["excitation_ports"]), "request.excitation_port_ids")
     unique_ids([output["id"] for output in request["outputs"]], "request.outputs")
+    scattering_contract(request)
     impedance_outputs(request)
     return nothing
 end
