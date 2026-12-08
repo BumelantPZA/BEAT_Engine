@@ -208,3 +208,52 @@ function _metal_launch(kernel, count::Integer, args...; groupsize::Integer=_meta
     Metal.@metal threads=groupsize groups=cld(count, groupsize) kernel(args...)
     return nothing
 end
+
+# Elementwise updates of device matrices, launched over the flat index with the sizes as
+# kernel arguments. A Metal.jl broadcast on a 2-D MtlArray takes the static-cartesian path,
+# which puts the array size in the kernel type: every new mesh size then compiled three new
+# kernels (~0.4 s in total). These compile once per element type.
+function _metal_scale_rows_kernel!(matrix, weights, row_count::Int, total::Int)
+    index = _metal_global_linear_index()
+    index > total && return nothing
+    row = (index - 1) % row_count + 1
+    @inbounds matrix[index] *= weights[row]
+    return nothing
+end
+
+function _metal_add_kernel!(target, source, total::Int)
+    index = _metal_global_linear_index()
+    index > total && return nothing
+    @inbounds target[index] += source[index]
+    return nothing
+end
+
+# matrix .*= reshape(weights, :, 1)
+function _metal_scale_rows!(matrix, weights)
+    size(matrix, 1) == length(weights) ||
+        throw(DimensionMismatch("row weights have length $(length(weights)); matrix has $(size(matrix, 1)) rows"))
+    _metal_launch(_metal_scale_rows_kernel!, length(matrix), matrix, weights, size(matrix, 1), length(matrix))
+    return matrix
+end
+
+function _metal_scale_kernel!(matrix, factor, total::Int)
+    index = _metal_global_linear_index()
+    index > total && return nothing
+    @inbounds matrix[index] *= factor
+    return nothing
+end
+
+# matrix .*= factor
+function _metal_scale!(matrix, factor)
+    _metal_launch(_metal_scale_kernel!, length(matrix), matrix, convert(eltype(matrix), factor), length(matrix))
+    return matrix
+end
+
+# target .+= source
+function _metal_add!(target, source)
+    size(target) == size(source) ||
+        throw(DimensionMismatch("cannot add size $(size(source)) into size $(size(target))"))
+    _metal_launch(_metal_add_kernel!, length(target), target, source, length(target))
+    return target
+end
+

@@ -923,7 +923,7 @@ function _metal_add_host_singular_corrections!(
         (operators.hypersingular, hypersingular),
     )
         d_host = MtlArray(host)
-        device .+= d_host
+        _metal_add!(device, d_host)
         Metal.synchronize()
         Metal.unsafe_free!(d_host)
     end

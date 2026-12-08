@@ -751,8 +751,8 @@ function assemble_burton_miller_neumann_system_metal(
         weight_elapsed = @elapsed begin
             if normalized_mode != :off
                 d_weights = MtlArray(Complex{T}.(p1_symmetry_orbit_weights(mesh, normalized_mode)))
-                lhs .*= reshape(d_weights, :, 1)
-                rhs .*= reshape(d_weights, :, 1)
+                _metal_scale_rows!(lhs, d_weights)
+                _metal_scale_rows!(rhs, d_weights)
                 Metal.synchronize()
                 Metal.unsafe_free!(d_weights)
             end
@@ -768,7 +768,7 @@ function assemble_burton_miller_neumann_system_metal(
             identity_rhs = (identity_cache.p1_dp0 * Complex{T}.(q_host)) .* (-Complex{T}(0.5) * coupling)
             d_identity_rhs = MtlArray(identity_rhs)
             try
-                rhs .+= d_identity_rhs
+                _metal_add!(rhs, d_identity_rhs)
                 Metal.synchronize()
             finally
                 Metal.unsafe_free!(d_identity_rhs)

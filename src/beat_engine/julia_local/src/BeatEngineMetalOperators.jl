@@ -39,10 +39,10 @@ end
 function _apply_metal_operator_p1_row_weights!(operators, mesh::BoundaryMesh{T}, symmetry_mode) where {T<:AbstractFloat}
     normalized_symmetry_mode(symmetry_mode) == :off && return nothing
     d_weights = MtlArray(Complex{T}.(p1_symmetry_orbit_weights(mesh, symmetry_mode)))
-    operators.single_layer .*= reshape(d_weights, :, 1)
-    operators.double_layer .*= reshape(d_weights, :, 1)
-    operators.adjoint_double_layer .*= reshape(d_weights, :, 1)
-    operators.hypersingular .*= reshape(d_weights, :, 1)
+    _metal_scale_rows!(operators.single_layer, d_weights)
+    _metal_scale_rows!(operators.double_layer, d_weights)
+    _metal_scale_rows!(operators.adjoint_double_layer, d_weights)
+    _metal_scale_rows!(operators.hypersingular, d_weights)
     Metal.synchronize()
     Metal.unsafe_free!(d_weights)
     return nothing

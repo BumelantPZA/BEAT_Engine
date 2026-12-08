@@ -281,16 +281,20 @@ function assemble_coupled_burton_miller_metal(
         end
         # Only the integral part is row weighted. The cached mass matrices
         # already include the orbit weights. Convert the retained -C to C here.
+        # Flat-index kernels, not 2-D broadcasts: those compile once per mesh size.
         if prepared.symmetry_mode == :off
-            c .*= -one(T)
+            _metal_scale!(c, -one(Complex{T}))
         else
-            weights = MtlArray(Complex{T}.(p1_symmetry_orbit_weights(mesh, prepared.symmetry_mode)))
+            host_weights = Complex{T}.(p1_symmetry_orbit_weights(mesh, prepared.symmetry_mode))
+            weights = MtlArray(host_weights)
+            negated_weights = MtlArray(.-host_weights)
             try
-                a .*= reshape(weights, :, 1)
-                c .= .-c .* reshape(weights, :, 1)
+                _metal_scale_rows!(a, weights)
+                _metal_scale_rows!(c, negated_weights)
                 Metal.synchronize()
             finally
                 Metal.unsafe_free!(weights)
+                Metal.unsafe_free!(negated_weights)
             end
         end
         scatter_metal_sparse_to_dense!(a, identity_cache.p1_p1; alpha=Complex{T}(0.5), add=true)
