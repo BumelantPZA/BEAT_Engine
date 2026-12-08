@@ -18,15 +18,14 @@ jobs:
       SCATTERING_BACKEND: ${{ inputs.backend == 'metal' && 'cpu' || 'cuda' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
-          python-version: '3.11'
+          enable-cache: false
       - uses: julia-actions/setup-julia@v2
         with:
           version: '1.12'
-      - run: python -m pip install -e .
-      - run: python -m beat_engine instantiate --backend ${{ env.SCATTERING_BACKEND }}
-      - run: python scripts/qualify_wall_scattering.py --backend ${{ env.SCATTERING_BACKEND }}
+      - run: uv run --python 3.11 --no-project --with-editable . python -m beat_engine instantiate --backend ${{ env.SCATTERING_BACKEND }}
+      - run: uv run --python 3.11 --no-project --with-editable . python scripts/qualify_wall_scattering.py --backend ${{ env.SCATTERING_BACKEND }}
   qualify:
     if: inputs.suite != 'wall-scattering'
     runs-on: [self-hosted, "${{ inputs.backend }}"]
