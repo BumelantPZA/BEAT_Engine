@@ -66,6 +66,7 @@
   ],
   "continuous_speaker_rom_versions": [1],
   "optional_output_quantities": [
+    "exterior_absorbed_power",
     "interface_average_normal_velocity",
     "interface_radiated_pressure",
     "radiation_impedance_matrix"

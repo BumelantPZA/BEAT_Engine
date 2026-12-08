@@ -183,6 +183,10 @@ def _scattering_outputs(request: dict) -> None:
     ):
         _fail("solver_options", "scattering requires direct CPU or CUDA assembly with symmetry off")
     for output in request["outputs"]:
+        if output["quantity"] == "exterior_absorbed_power":
+            if not active or output["target_ids"] or output["options"]:
+                _fail("outputs", "exterior_absorbed_power requires plane waves, empty target_ids and empty options")
+            continue
         if active != (output["quantity"] in SCATTERING_PRESSURES):
             _fail("outputs.quantity", "plane waves require explicit scattered or total pressure outputs")
         if active:
