@@ -2,6 +2,18 @@ module AbsorbedPowerTests
 using Test, LinearAlgebra, StaticArrays
 include(joinpath(@__DIR__, "..", "exterior_scattering.jl"))
 
+@testset "open scatterer perimeter lies on the rigid wall" begin
+    vertices = [SVector(-1.,0.,-1.), SVector(1.,0.,-1.), SVector(0.,0.,1.), SVector(0.,1.,0.)]
+    faces = [(1,4,2), (2,4,3), (3,4,1)]
+    surface(faces) = (; vertices, faces, face_vertices=[map(i -> vertices[i], f) for f in faces])
+    @test isnothing(validate_scatterer(surface(faces), true))
+    @test_throws "closed surface" validate_scatterer(surface(faces))
+    @test_throws "closed surface" validate_scatterer(surface(faces[1:2]), true)
+    @test_throws "outward" validate_scatterer(surface(reverse.(faces)), true)
+    vertices[1] = SVector(-1.,-0.1,-1.)
+    @test_throws "Y >= 0" validate_scatterer(surface(faces), true)
+end
+
 @testset "absorbed power of a linear total pressure trace" begin
     vertices = [SVector(0.,0.,0.), SVector(2.,0.,0.), SVector(0.,1.,0.)]
     mesh = (; vertices, faces=[(1,2,3)], areas=[1.0], physical_tags=[2])

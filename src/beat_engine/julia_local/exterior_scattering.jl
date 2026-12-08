@@ -3,6 +3,9 @@
 function validate_scatterer(mesh, ground=false)
     # Opposed directed edges establish closure and consistent winding. Check
     # the signed volume of each connected shell independently.
+    if ground && any(x -> x[2] < 0, mesh.vertices)
+        error("Wall-mounted scatterers must lie at Y >= 0")
+    end
     owner = Dict{Tuple{Int,Int},Int}()
     for (f,(a,b,c)) in enumerate(mesh.faces), edge in ((a,b),(b,c),(c,a))
         haskey(owner, edge) && error("Scatterer has duplicate or inconsistently oriented edges")
@@ -24,7 +27,8 @@ function validate_scatterer(mesh, ground=false)
             a,b,c = mesh.faces[f]
             for edge in ((b,a),(c,b),(a,c))
                 neighbor = get(owner, edge, 0)
-                if neighbor == 0 && ground && all(v -> iszero(mesh.vertices[v][2]), edge)
+                if ground && all(v -> iszero(mesh.vertices[v][2]), edge)
+                    neighbor == 0 || error("An edge on the wall must be an exposed perimeter edge")
                     continue
                 end
                 neighbor != 0 || error("Exterior scattering requires a closed surface")
