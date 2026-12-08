@@ -6,7 +6,7 @@
   },
   "engine": {
     "name": "BEAT Engine",
-    "version": "0.13.0"
+    "version": "0.14.0"
   },
   "contracts": {
     "system_request": [
@@ -75,6 +75,7 @@
     "file",
     "inline_json"
   ],
+  "ground_scattering_v1": ["cpu", "cuda"],
   "exterior_scattering_v1": ["cpu", "cuda"],
   "exterior_component_kinds": [
     "incident_plane_wave",

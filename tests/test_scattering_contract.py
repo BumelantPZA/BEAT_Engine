@@ -59,3 +59,17 @@ def test_scattering_requires_advertised_backend_and_explicit_pressure():
     payload["outputs"][0]["quantity"] = "exterior_pressure"
     with pytest.raises(ValueError, match="explicit"):
         validate_solve_request(payload)
+
+
+def test_wall_scattering_requires_compatible_worker():
+    payload = request()
+    payload["solver_options"]["symmetry"] = "ground"
+    info = json.loads((ROOT / "worker-v1.json").read_text())
+    info["backends"] = {"cpu": {"available": True}}
+    negotiate_submission(info, payload, "solve")
+    del info["ground_scattering_v1"]
+    with pytest.raises(WorkerCompatibilityError, match="wall scattering"):
+        negotiate_submission(info, payload, "solve")
+    payload["solver_options"]["symmetry"] = "xy"
+    with pytest.raises(ValueError, match="off or ground"):
+        validate_solve_request(payload)

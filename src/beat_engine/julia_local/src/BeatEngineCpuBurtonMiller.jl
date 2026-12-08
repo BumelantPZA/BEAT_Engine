@@ -465,17 +465,16 @@ function assemble_burton_miller_neumann_system_cpu(
             lhs .+= Complex{T}(0.5) .* Complex{T}.(identity_p1_p1)
             rhs .+= (Complex{T}.(identity_p1_dp0) * loads) .* (-Complex{T}(0.5) * coupling)
         else
-            symmetry_mode === :off || error("Robin assembly requires the full surface")
             mass = l2_identity_element_matrix(one(T), :p1, :p1, rule)
             for (f, nodes) in enumerate(mesh.faces)
                 area = mesh.areas[f]
                 b = -coupling * area / T(6)
                 for (i, row) in enumerate(nodes)
                     for drive in axes(loads, 2)
-                        rhs[row, drive] += b * loads[f, drive]
+                        rhs[row, drive] += weights[row] * b * loads[f, drive]
                     end
                     for (j, col) in enumerate(nodes)
-                        lhs[row, col] += area * mass[i,j] / 2 - b * weights_per_node[f]
+                        lhs[row, col] += weights[row] * (area * mass[i,j] / 2 - b * weights_per_node[f])
                     end
                 end
             end

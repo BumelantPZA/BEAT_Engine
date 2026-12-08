@@ -50,6 +50,7 @@ jobs:
       - run: julia --startup-file=no src/beat_engine/julia_local/tests/metal_initialization_tests.jl
       - run: julia --threads=2 --startup-file=no --project=src/beat_engine/julia_local src/beat_engine/julia_local/tests/runtests.jl
       - run: julia --threads=2 --startup-file=no --project=src/beat_engine/julia_local src/beat_engine/julia_local/tests/reference_tests.jl
+      - run: python scripts/qualify_wall_scattering.py --backend cpu
       - run: python -m build
       - uses: actions/upload-artifact@v4
         with:

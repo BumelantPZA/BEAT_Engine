@@ -1124,10 +1124,16 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
         system, excitation_port_ids, boundaries, bem_domain, mesh, unbounded_region, symmetry_mode,
         symmetry_tolerance=symmetry_tolerance,
     ) : nothing
-    scattering && validate_scatterer(mesh)
+    if scattering
+        validate_scatterer(mesh, symmetry_mode == :ground)
+        if symmetry_mode == :ground
+            all(x -> x[2] >= 0, Iterators.flatten(values(field_points_by_output))) ||
+                error("Ground scattering receivers must lie at Y >= 0")
+        end
+    end
     treatments = Dict(bem_domain.boundary_tag_by_id[b["id"]] => b["parameters"]["wall_impedance"]
         for b in boundaries if haskey(b["parameters"], "wall_impedance") && scattering)
-    excitations = scattering ? scattering_waves(system, excitation_port_ids, FloatType) :
+    excitations = scattering ? scattering_waves(system, excitation_port_ids, FloatType, symmetry_mode == :ground) :
         has_transducers ? lumped.basis : exterior_excitations(
         excitation_port_ids,
         (ports=port_objects, items=components),
@@ -1472,7 +1478,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
                         field = exterior_field(points, mesh, p, q, wavenumber, selected_field_cache, backend;
                             cpu_kernel=exterior_cpu_field_kernel(backend))
                         quantity == "exterior_total_pressure" ?
-                            field .+ [incident_pressure(x, wave, outgoing_wavenumber(wavenumber)) for x in points] : field
+                            field .+ [background_pressure(x, wave, outgoing_wavenumber(wavenumber)) for x in points] : field
                     end
                     push!(quantities, quantity_wire(output, rows(values, FloatType), "Pa", ["excitation", "observation"]))
                     field_s += (time_ns() - field_started) / 1.0e9
