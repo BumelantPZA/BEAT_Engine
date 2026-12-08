@@ -174,6 +174,11 @@ function scattering_contract(request)
             fail("solver_options", "scattering requires direct CPU or CUDA assembly with symmetry off")
     end
     for output in request["outputs"]
+        if output["quantity"] == "exterior_absorbed_power"
+            active && isempty(output["target_ids"]) && isempty(output["options"]) ||
+                fail("outputs", "exterior_absorbed_power requires plane waves, empty target_ids and empty options")
+            continue
+        end
         active == (output["quantity"] in scattering_pressures) || fail("output.quantity", "plane waves require explicit scattered or total pressure")
         if active
             isempty(output["target_ids"]) || fail("output.target_ids", "scattering receivers are specified by points_m")

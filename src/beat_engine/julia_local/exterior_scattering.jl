@@ -44,9 +44,10 @@ end
 incident_pressure(x, wave, signed_k) = wave.amplitude * cis(signed_k * dot(x - wave.origin, wave.direction))
 
 function scattering_loads(mesh, waves, treatments, frequency::T, c, rho, omega, k) where {T}
-    beta = Dict(tag => -neumann_scale(rho, omega) * miki_rigid_backed_surface_admittance(
-        frequency, c, rho, T(spec["thickness_m"]), T(spec["flow_resistivity_pa_s_per_m2"])) / T(3)
+    admittances = Dict(tag => miki_rigid_backed_surface_admittance(
+        frequency, c, rho, T(spec["thickness_m"]), T(spec["flow_resistivity_pa_s_per_m2"]))
         for (tag, spec) in treatments)
+    beta = Dict(tag => -neumann_scale(rho, omega) * y / T(3) for (tag, y) in admittances)
     weights = Complex{T}[get(beta, tag, zero(Complex{T})) for tag in mesh.physical_tags]
     signed_k = outgoing_wavenumber(k)
     loads = map(waves) do wave
@@ -61,7 +62,22 @@ function scattering_loads(mesh, waves, treatments, frequency::T, c, rho, omega, 
             weights[f] * (p[a] + p[b] + p[d]) - q
         end
     end
-    return weights, loads
+    return weights, loads, admittances
+end
+
+function exterior_absorbed_power(mesh, scattered, wave, signed_k, admittances)
+    isempty(admittances) && return 0.0
+    total = [p + incident_pressure(x, wave, signed_k) for (p,x) in zip(scattered, mesh.vertices)]
+    watts = 0.0
+    for (face, (a,b,c)) in enumerate(mesh.faces)
+        y = get(admittances, mesh.physical_tags[face], nothing)
+        isnothing(y) && continue
+        p, q, r = ComplexF64(total[a]), ComplexF64(total[b]), ComplexF64(total[c])
+        # Exact integral of |P1 pressure|^2 via the triangle mass matrix.
+        mean_square = (abs2(p) + abs2(q) + abs2(r) + abs2(p+q+r)) / 12
+        watts += 0.5 * real(y) * mesh.areas[face] * mean_square
+    end
+    return watts
 end
 
 function scattered_flux!(loads, pressures, weights, mesh)

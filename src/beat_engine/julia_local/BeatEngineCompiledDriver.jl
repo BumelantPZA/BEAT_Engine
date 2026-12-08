@@ -1336,7 +1336,7 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
             end
             robin_weights = nothing
             if scattering
-                robin_weights, neumann_values = scattering_loads(
+                robin_weights, neumann_values, wall_admittances = scattering_loads(
                     mesh, excitations, treatments, frequency_hz, sound_speed, density, omega, wavenumber)
             else
                 neumann_values = has_transducers ?
@@ -1460,7 +1460,12 @@ function solve_exterior_request(request, system, unbounded_region; event_mode=fa
             fields_by_excitation = [Dict{String,Any}() for _ in pressures]
             for output in outputs
                 quantity = String(output["quantity"])
-                if quantity in BeatEngineContract.scattering_pressures
+                if quantity == "exterior_absorbed_power"
+                    values = map(pressures, excitations) do p, wave
+                        FloatType(exterior_absorbed_power(mesh, p, wave, outgoing_wavenumber(wavenumber), wall_admittances))
+                    end
+                    push!(quantities, quantity_wire(output, values, "W", ["excitation"]))
+                elseif quantity in BeatEngineContract.scattering_pressures
                     field_started = time_ns()
                     points = field_points_by_output[String(output["id"])]
                     values = map(pressures, neumann_values, excitations) do p, q, wave

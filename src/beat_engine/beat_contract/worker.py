@@ -100,6 +100,11 @@ def negotiate_submission(info: dict, request: dict, operation: str) -> dict:
             _require(
                 backend in info.get("exterior_scattering_v1", []), f"exterior scattering v1 is unavailable on {backend}"
             )
+        if any(o["quantity"] == "exterior_absorbed_power" for o in request["outputs"]):
+            _require(
+                "exterior_absorbed_power" in info.get("optional_output_quantities", []),
+                "exterior absorbed power is unavailable; update BEAT Engine.",
+            )
         if any("mesh_data" in mesh for mesh in request["compiled_system"]["meshes"]):
             _require(1 in contracts.get("mesh_data", []), "mesh_data version 1 is unavailable; update BEAT Engine.")
         for name, version in (
