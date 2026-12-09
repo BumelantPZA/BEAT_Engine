@@ -2240,6 +2240,8 @@ function build_condensed_coupled_system(
     schur_block_columns::Int=32,
     allow_transducer_condensation::Bool=true,
     bem_operators=nothing,
+    fem_stage_done=nothing,
+    dense_gate=nothing,
 ) where {T<:AbstractFloat}
     # `relative_residual` needs the monolithic coupled matrix, which this formulation never
     # forms. `fem_interior_residual` on each solution is the condensed-appropriate check.
@@ -2475,15 +2477,15 @@ function build_condensed_coupled_system(
           bem_combine_s, bem_motion_block, bem_prescribed_rhs, interface_radiation_replay, bem_matrix_s
     try
         bem_operator_started = time_ns()
-        prefetched = nothing
-        operators = if isnothing(bem_operators)
+        # `bem_operators()` may return `nothing` (no producer covers this frequency): assemble here.
+        prefetched = isnothing(bem_operators) ? nothing : bem_operators()
+        operators = if isnothing(prefetched)
             _assemble_condensed_bem_operators(
                 bem_mesh, prepared, wavenumber, singular_order; combined_identity=combined_identity,
             )
         else
             # Assembled and combined ahead by the sweep pipeline (`assemble_condensed_bem_operators`);
             # waiting for it here keeps the FEM task above overlapping whatever is still in flight.
-            prefetched = bem_operators()
             prefetched.wavenumber == wavenumber || error(
                 "Coupled sweep pipeline delivered BEM operators for k=$(prefetched.wavenumber) where " *
                 "k=$(wavenumber) was needed.",
@@ -2535,6 +2537,13 @@ function build_condensed_coupled_system(
         end
     end
     fem_condensation_s = (time_ns() - condensation_started) / 1.0e9
+    # The split FEM lane (`BLAB_COUPLED_FEM_LANE`, compiled driver): `fem_stage_done(condensation)`
+    # lets the next frequency's build start here, and `dense_gate()` holds this frequency's dense part
+    # until the previous frequency's solve has returned. Its wait is reported apart from the build.
+    isnothing(fem_stage_done) || fem_stage_done(condensation)
+    dense_gate_started = time_ns()
+    isnothing(dense_gate) || dense_gate()
+    dense_gate_wait_s = (time_ns() - dense_gate_started) / 1.0e9
 
     block_assembly_started = time_ns()
     fem_count = length(fem_mesh.vertices)
@@ -2841,6 +2850,8 @@ function build_condensed_coupled_system(
             interface_elimination_split=elimination_split,
             coupled_factorization_s=coupled_factorization_s,
             replay_factorization_s=0.0,
+            # Time the dense part waited for the previous frequency's solve (split FEM lane).
+            dense_gate_wait_s=dense_gate_wait_s,
         ),
     )
 end
@@ -2918,6 +2929,24 @@ function _solution_from_parts(
         interface_map=system.interface_map,
         interface_operators=system.interface_operators,
     )
+end
+
+"""
+    condensed_solve_skips_fem_factor(excitations; reconstruct_interior) -> Bool
+
+Whether `solve_condensed_coupled_excitations` leaves the FEM factorization alone for these
+excitations: every FEM right-hand side is zero (voltage drives, or BEM-only prescribed sources),
+so `_forward_schur` skips the reduction, and the interior back substitution is skipped. The split
+FEM lane may refactor the shared MUMPS solver beside such a solve.
+"""
+function condensed_solve_skips_fem_factor(excitations; reconstruct_interior::Bool)
+    reconstruct_interior && return false
+    return all(excitations) do excitation
+        kind = Symbol(excitation.kind)
+        kind == :voltage ||
+            (kind == :normal_velocity && hasproperty(excitation, :fem_boundary_tags) &&
+             isempty(excitation.fem_boundary_tags))
+    end
 end
 
 """

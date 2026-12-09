@@ -256,9 +256,11 @@ function coupled_sweep_pipeline_plan(
 end
 
 # BLAB_COUPLED_FEM_LANE: build frequency i+1's coupled system (FEM stage, BEM matrix, dense LU)
-# while frequency i evaluates its fields and emits its result. The build is the same work in the
-# same order, so the outputs are bit-identical; it only starts once frequency i's solve is done,
-# so the shared MUMPS factor slot is free.
+# beside frequency i. The build is the same work in the same order, so the outputs are
+# bit-identical. When frequency i's solve leaves the FEM factorization alone (zero FEM right-hand
+# side, no interior back substitution) the build is split: its FEM stage starts once frequency i's
+# FEM stage is done, and its dense part waits for frequency i's solve. Otherwise it starts once
+# frequency i's solve is done, so the shared MUMPS factor slot is free.
 
 const COUPLED_FEM_LANE_ENV = "BLAB_COUPLED_FEM_LANE"
 const COUPLED_FEM_LANE_MIN_SAVING_ENV = "BLAB_COUPLED_FEM_LANE_MIN_SAVING"
@@ -267,27 +269,40 @@ const COUPLED_FEM_LANE_MIN_SAVING_ENV = "BLAB_COUPLED_FEM_LANE_MIN_SAVING"
 const COUPLED_FEM_LANE_MIN_SAVING_DEFAULT = 0.10
 
 """
-    coupled_fem_lane_saving_seconds(build_s, solve_s, tail_s) -> (saving_s, sequential_s)
+    coupled_fem_lane_saving_seconds(build_s, solve_s, tail_s; dense_s=nothing) -> (saving_s, sequential_s)
 
 Modelled seconds per frequency that building the next frequency ahead saves, and the sequential
 per-frequency time, from sequential sections: B (`build_s`, the whole coupled build), V
 (`solve_s`) and F (`tail_s`, from the end of the solve to the end of the frequency: fields,
-output and release). A sequential frequency costs `B + V + F`; with the lane B runs beside F, so
-one costs `max(B, F) + V` and the saving is `min(B, F)`, an upper bound (both sides share the
-host and the GPU).
+output and release). A sequential frequency costs `B + V + F`. Both models are upper bounds
+(both sides share the host and the GPU).
+
+Without `dense_s` the next build starts after the solve and runs beside F, so a frequency costs
+`max(B, F) + V` and the saving is `min(B, F)`.
+
+With `dense_s` (D, block assembly and dense LU, the end of B) the build is split: the next FEM
+stage P = B - D starts when this one's is done and the main loop has reached this frequency, and
+the next dense part waits for this solve. The steady period is then
+`max(P, D + V, F + V, (P + D + V + F) / 2)`: the FEM chain, the dense-solve chain, the main loop,
+and the two-frequency cycle FEM(i+1) after F(i-1), D(i+1), then V(i+1) after F(i).
 """
-function coupled_fem_lane_saving_seconds(build_s::Real, solve_s::Real, tail_s::Real)
+function coupled_fem_lane_saving_seconds(build_s::Real, solve_s::Real, tail_s::Real; dense_s=nothing)
     B, V, F = Float64.((build_s, solve_s, tail_s))
-    return (saving_s=max(min(B, F), 0.0), sequential_s=B + V + F)
+    sequential = B + V + F
+    isnothing(dense_s) && return (saving_s=max(min(B, F), 0.0), sequential_s=sequential)
+    D = clamp(Float64(dense_s), 0.0, max(B, 0.0))
+    P = B - D
+    period = max(P, D + V, F + V, (P + D + V + F) / 2)
+    return (saving_s=max(sequential - period, 0.0), sequential_s=sequential)
 end
 
 """
     coupled_fem_lane_plan(timings; remaining_frequencies, bem_backend, in_flight_bytes,
                           available_bytes, threads, eligible, setting, min_saving)
 
-Whether a coupled sweep should build each remaining frequency while the previous one evaluates
-its fields, and why. `timings` holds medians of `build_s`, `solve_s` and `tail_s` over the
-frequencies solved so far, or `nothing` before the first has finished: then `auto` turns the
+Whether a coupled sweep should build each remaining frequency beside the previous one, and why.
+`timings` holds medians of `build_s`, `solve_s` and `tail_s` (and `dense_s` when the build is
+split, see `coupled_fem_lane_saving_seconds`) over the frequencies solved so far, or `nothing` before the first has finished: then `auto` turns the
 lane on as `:provisional` wherever the other checks pass, and the caller re-plans from the first
 measured frequency. `eligible=false` (a request whose later stages
 read the condensed system again, such as the speaker ROM) wins over every setting. `reason` is
@@ -307,7 +322,8 @@ function coupled_fem_lane_plan(
     min_saving::Real=_overlap_env_float(COUPLED_FEM_LANE_MIN_SAVING_ENV, COUPLED_FEM_LANE_MIN_SAVING_DEFAULT),
 )
     model = timings === nothing ? (saving_s=nothing, sequential_s=nothing) :
-            coupled_fem_lane_saving_seconds(timings.build_s, timings.solve_s, timings.tail_s)
+            coupled_fem_lane_saving_seconds(timings.build_s, timings.solve_s, timings.tail_s;
+                dense_s=get(timings, :dense_s, nothing))
     setting = lowercase(strip(setting))
     setting in ("auto", "on", "off") || error(
         "Unsupported $COUPLED_FEM_LANE_ENV value: $(repr(setting)). Expected auto, on, or off.",

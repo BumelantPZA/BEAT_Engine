@@ -3234,22 +3234,65 @@ function solve_request_impl(request; event_mode=false)
     )
     metal_field_points = nothing
     pipeline_candidate = use_condensed_solver && coupled_cache !== nothing && length(pipeline_frequencies) > 1
-    # BLAB_COUPLED_FEM_LANE (`coupled_fem_lane_plan`): frequency i+1's build starts as a task when
-    # frequency i's solve returns. Under `auto` the lane starts provisionally at the first solve and
-    # is re-planned after every frequency from the measured build and tail; it stays on while the
-    # tail is long enough to hide part of the build. Nothing after the solve calls MUMPS, so the build may
-    # refactor the shared solver; the speaker ROM and its rank experiment read the system later
-    # and keep the sequential order.
+    # BLAB_COUPLED_FEM_LANE (`coupled_fem_lane_plan`): frequency i+1's build runs as a task beside
+    # frequency i. The task is queued when the main loop reaches frequency i (at frequency 1, once
+    # its build has returned), so at most two coupled systems are alive. When frequency i's solve
+    # leaves the FEM factorization alone (`condensed_solve_skips_fem_factor`, MUMPS condensation)
+    # the build is split: it starts once frequency i's FEM stage is done and its dense part waits
+    # for frequency i's solve. Otherwise it starts when frequency i's solve returns, as nothing
+    # after the solve calls MUMPS and the build may refactor the shared solver. Under `auto` the
+    # lane starts provisionally after the first build and is re-planned after every frequency from
+    # the measured sections. The speaker ROM and its rank experiment read the system later and
+    # keep the sequential order.
     lane_build = nothing
+    lane_next = nothing
     lane_plan = nothing
-    lane_build_seconds = Dict{Int,Float64}()
-    # (build, solve, tail) seconds per finished frequency; the first is kept apart (compilation).
+    lane_frequency_count = length(request["frequencies_hz"])
+    # Written by the build that owns the index and read after it is joined, so no lock.
+    lane_build_seconds = fill(NaN, lane_frequency_count)
+    # (build, solve, tail, dense) seconds per finished frequency; the first is kept apart (compilation).
     lane_first_sample = nothing
-    lane_samples = NTuple{3,Float64}[]
+    lane_samples = NTuple{4,Float64}[]
     dense_system_rows = 0
     lane_eligible = use_condensed_solver && !rom_requested &&
                     isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing))
-    build_frequency = frequency_index -> begin
+    # BLAB_COUPLED_DEMAND_RECONSTRUCTION: skip the interior back substitution only when every
+    # requested output is known not to read interior FEM pressure.
+    reconstruct_interior = !(
+        use_condensed_solver &&
+        BeatEngineCoupledCondensed._demand_reconstruction_enabled(bem_backend) &&
+        !validation_diagnostics &&
+        isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)) &&
+        all(String(output["quantity"]) in INTERIOR_FREE_COUPLED_OUTPUTS for output in outputs)
+    )
+    lane_split_requested = lane_eligible &&
+        BeatEngineCoupledCondensed.condensed_solve_skips_fem_factor(excitations; reconstruct_interior)
+    # Split-lane gates per frequency i: `lane_fem_done[i]` once its FEM stage is fetched, with
+    # `lane_fem_split_safe[i]` (set before the notify) saying whether its solve leaves the FEM
+    # factorization alone; `lane_solve_done[i]` once its solve has returned. `lane_aborted` and a
+    # notify of every gate release the waiting builds when the sweep fails or is cancelled.
+    lane_fem_done = [Base.Event() for _ in 1:lane_frequency_count]
+    lane_fem_split_safe = fill(false, lane_frequency_count)
+    lane_solve_done = [Base.Event() for _ in 1:lane_frequency_count]
+    lane_aborted = Threads.Atomic{Bool}(false)
+    # Each build chooses its BEM operator source when its BEM stage starts, under this lock, and the
+    # sweep pipeline starts at the first frequency no build has claimed: a build ahead may already
+    # have chosen to assemble its own operators when the pipeline is planned.
+    bem_source_lock = ReentrantLock()
+    bem_source_claimed = Ref(0)
+    claim_bem_operators = frequency_index -> begin
+        pipeline, start = lock(bem_source_lock) do
+            bem_source_claimed[] = max(bem_source_claimed[], frequency_index)
+            sweep_pipeline, sweep_pipeline_start
+        end
+        pipeline === nothing ? nothing : take_sweep_assembly!(pipeline, frequency_index - start + 1)
+    end
+    lane_fem_stage_done = (frequency_index, condensation) -> begin
+        lane_fem_split_safe[frequency_index] = lane_split_requested &&
+            hasproperty(condensation, :backend) && condensation.backend == :mumps_seq
+        notify(lane_fem_done[frequency_index])
+    end
+    build_frequency = (frequency_index, dense_gate=nothing) -> try
         build_started = time_ns()
         frequency_hz = FloatType(request["frequencies_hz"][frequency_index])
         println(stderr, "Coupled $(precision_name)/$(bem_backend): assembling $(frequency_hz) Hz")
@@ -3297,8 +3340,9 @@ function solve_request_impl(request; event_mode=false)
                 # ROM exports and the rank experiment read transducer surfaces from the Schur block.
                 allow_transducer_condensation=!rom_requested &&
                     isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)),
-                bem_operators=sweep_pipeline === nothing ? nothing :
-                              () -> take_sweep_assembly!(sweep_pipeline, frequency_index - sweep_pipeline_start + 1),
+                bem_operators=pipeline_candidate ? () -> claim_bem_operators(frequency_index) : nothing,
+                fem_stage_done=condensation -> lane_fem_stage_done(frequency_index, condensation),
+                dense_gate=dense_gate,
             )
         else
             build_coupled_system(
@@ -3328,8 +3372,24 @@ function solve_request_impl(request; event_mode=false)
                 prescribed_bem_normal_velocity=prescribed_bem_normal_velocity,
             )
         end
-        lane_build_seconds[frequency_index] = (time_ns() - build_started) / 1.0e9
+        lane_build_seconds[frequency_index] = (time_ns() - build_started) / 1.0e9 -
+            (use_condensed_solver ? built_system.timings.dense_gate_wait_s : 0.0)
         built_system
+    catch
+        # Whoever waits for this FEM stage goes on to the error (`lane_fem_split_safe` stays false
+        # unless the stage finished).
+        notify(lane_fem_done[frequency_index])
+        rethrow()
+    end
+    # The lane's build of frequency `next`; returns `nothing` when the sweep stopped first.
+    spawn_lane_build = next -> Threads.@spawn begin
+        previous = next - 1
+        wait(lane_fem_done[previous])
+        lane_fem_split_safe[previous] || wait(lane_solve_done[previous])
+        lane_aborted[] ? nothing : build_frequency(next, () -> begin
+            wait(lane_solve_done[previous])
+            lane_aborted[] && error("Coupled FEM lane stopped before frequency $next's dense stage.")
+        end)
     end
     try
         # CPU exterior fields use BLAB_BEAT_CPU_FIELD_KERNEL (default simd), as exterior-only solves do.
@@ -3351,6 +3411,12 @@ function solve_request_impl(request; event_mode=false)
             selected_quadrature_order = quadrature_selections === nothing ? quadrature_order :
                                         quadrature_selections[frequency_index].order
             assembly_started = time_ns()
+            # Queued before this frequency's own build is collected, so it can start as soon as this
+            # frequency's FEM stage is done.
+            if lane_plan !== nothing && lane_plan.enabled && frequency_index < lane_frequency_count &&
+               !cancel_requested()
+                lane_next = spawn_lane_build(frequency_index + 1)
+            end
             built_ahead = lane_build !== nothing
             coupled_system = if built_ahead
                 # Built beside the previous frequency's fields (BLAB_COUPLED_FEM_LANE).
@@ -3364,8 +3430,24 @@ function solve_request_impl(request; event_mode=false)
             else
                 build_frequency(frequency_index)
             end
+            lane_build, lane_next = lane_next, nothing
             assembly_s = (time_ns() - assembly_started) / 1.0e9
             use_condensed_solver && (dense_system_rows = size(coupled_system.factorization, 1))
+            lane_dense_s = use_condensed_solver ?
+                           coupled_system.timings.block_assembly_s + coupled_system.timings.coupled_factorization_s : NaN
+            if lane_eligible && lane_plan === nothing && frequency_index == 1
+                lane_plan = coupled_fem_lane_plan(
+                    nothing;
+                    remaining_frequencies=lane_frequency_count - frequency_index,
+                    bem_backend=bem_backend,
+                    in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
+                    available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
+                    eligible=lane_eligible,
+                )
+                if lane_plan.enabled && frequency_index < lane_frequency_count && !cancel_requested()
+                    lane_build = spawn_lane_build(frequency_index + 1)
+                end
+            end
             if pipeline_candidate && sweep_pipeline === nothing && frequency_index > 1 &&
                (sweep_pipeline_plan === nothing || sweep_pipeline_plan.reason in (:model, :memory))
                 timings = coupled_system.timings
@@ -3391,24 +3473,24 @@ function solve_request_impl(request; event_mode=false)
                     available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
                 )
                 if sweep_pipeline_plan !== nothing && sweep_pipeline_plan.enabled
-                    sweep_pipeline_start = frequency_index + 1
-                    sweep_pipeline = start_sweep_assembly_pipeline(
-                        step -> produce_operators(sweep_pipeline_start + step - 1),
-                        length(pipeline_frequencies) - frequency_index,
-                        1,
-                        release_pipelined_operators,
-                    )
+                    lock(bem_source_lock) do
+                        # A build ahead (FEM lane) that already chose to assemble its own operators keeps
+                        # them; the producer starts after it, once that assembly is off the GPU (its FEM
+                        # stage is collected after its BEM stage).
+                        claimed = bem_source_claimed[]
+                        claimed > frequency_index && wait(lane_fem_done[claimed])
+                        if claimed < length(pipeline_frequencies)
+                            sweep_pipeline_start = claimed + 1
+                            sweep_pipeline = start_sweep_assembly_pipeline(
+                                step -> produce_operators(sweep_pipeline_start + step - 1),
+                                length(pipeline_frequencies) - claimed,
+                                1,
+                                release_pipelined_operators,
+                            )
+                        end
+                    end
                 end
             end
-            # BLAB_COUPLED_DEMAND_RECONSTRUCTION: skip the interior back substitution only when every
-            # requested output is known not to read interior FEM pressure.
-            reconstruct_interior = !(
-                use_condensed_solver &&
-                BeatEngineCoupledCondensed._demand_reconstruction_enabled(bem_backend) &&
-                !validation_diagnostics &&
-                isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)) &&
-                all(String(output["quantity"]) in INTERIOR_FREE_COUPLED_OUTPUTS for output in outputs)
-            )
             solve_started = time_ns()
             solutions = use_condensed_solver ?
                         solve_condensed_coupled_excitations(
@@ -3418,21 +3500,8 @@ function solve_request_impl(request; event_mode=false)
                         ) :
                         solve_coupled_excitations(coupled_system, excitations)
             solve_s = (time_ns() - solve_started) / 1.0e9
-            # The solve was this frequency's last use of MUMPS; the next build may start.
-            if lane_eligible && lane_plan === nothing && frequency_index == 1
-                lane_plan = coupled_fem_lane_plan(
-                    nothing;
-                    remaining_frequencies=length(request["frequencies_hz"]) - frequency_index,
-                    bem_backend=bem_backend,
-                    in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
-                    available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
-                    eligible=lane_eligible,
-                )
-            end
-            if lane_plan !== nothing && lane_plan.enabled && frequency_index < length(request["frequencies_hz"]) &&
-               !cancel_requested()
-                lane_build = Threads.@spawn build_frequency(frequency_index + 1)
-            end
+            # The solve was this frequency's last use of MUMPS; the next build may refactor it.
+            notify(lane_solve_done[frequency_index])
             interface_error_sets = [
                 per_interface_errors(
                     solution,
@@ -3979,6 +4048,8 @@ function solve_request_impl(request; event_mode=false)
                     sweep_pipeline_plan === nothing ? nothing : sweep_pipeline_plan.saving_model_s
                 # Whether this frequency was built beside the previous one's fields.
                 diagnostics["coupled_fem_lane"] = built_ahead
+                # Whether that build started at the previous frequency's FEM stage (split) rather than its solve.
+                diagnostics["coupled_fem_lane_split"] = built_ahead && lane_fem_split_safe[frequency_index - 1]
                 diagnostics["coupled_fem_lane_reason"] = lane_plan === nothing ? nothing : String(lane_plan.reason)
                 diagnostics["coupled_fem_lane_saving_model_s"] = lane_plan === nothing ? nothing : lane_plan.saving_model_s
             end
@@ -4006,7 +4077,7 @@ function solve_request_impl(request; event_mode=false)
             release_coupled_system!(coupled_system)
             coupled_system = nothing
             solved_count = frequency_index
-            if lane_eligible && haskey(lane_build_seconds, frequency_index) &&
+            if lane_eligible && !isnan(lane_build_seconds[frequency_index]) &&
                (lane_plan === nothing || lane_plan.reason in (:provisional, :model))
                 # Re-planned after every frequency: from the first frequency until a later one has
                 # finished (the first carries compilation), then from medians of the later ones.
@@ -4014,14 +4085,19 @@ function solve_request_impl(request; event_mode=false)
                     lane_build_seconds[frequency_index],
                     solve_s,
                     (time_ns() - solve_started) / 1.0e9 - solve_s,
+                    lane_dense_s,
                 )
                 frequency_index == 1 ? (lane_first_sample = sample) : push!(lane_samples, sample)
                 basis = isempty(lane_samples) ? [lane_first_sample] : lane_samples
                 begin
-                    medians = [median(sample[column] for sample in basis) for column in 1:3]
+                    medians = [median(sample[column] for sample in basis) for column in 1:4]
+                    # The split model holds while this frequency's solve left the FEM factor alone.
+                    lane_timings = lane_fem_split_safe[frequency_index] ?
+                        (build_s=medians[1], solve_s=medians[2], tail_s=medians[3], dense_s=medians[4]) :
+                        (build_s=medians[1], solve_s=medians[2], tail_s=medians[3])
                     lane_plan = coupled_fem_lane_plan(
-                        (build_s=medians[1], solve_s=medians[2], tail_s=medians[3]);
-                        remaining_frequencies=length(request["frequencies_hz"]) - frequency_index,
+                        lane_timings;
+                        remaining_frequencies=lane_frequency_count - frequency_index,
                         bem_backend=bem_backend,
                         # One more coupled system: the dense matrix, its LU and the residual copy.
                         in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
@@ -4032,15 +4108,22 @@ function solve_request_impl(request; event_mode=false)
             end
         end
     finally
-        # A build started ahead is joined (and its system released) before anything it reads goes.
-        if lane_build !== nothing
+        # A build started ahead is released from its gates, joined (and its system released) before
+        # anything it reads goes.
+        lane_aborted[] = true
+        foreach(notify, lane_fem_done)
+        foreach(notify, lane_solve_done)
+        for lane_task in (lane_next, lane_build)
+            lane_task === nothing && continue
             try
-                built = fetch(lane_build)
-                use_condensed_solver ? release_condensed_coupled_system!(built) : release_coupled_system!(built)
+                built = fetch(lane_task)
+                built === nothing ||
+                    (use_condensed_solver ? release_condensed_coupled_system!(built) : release_coupled_system!(built))
             catch
             end
-            lane_build = nothing
         end
+        lane_next = nothing
+        lane_build = nothing
         # Before the cache: the producer assembles from the cache's device buffers.
         shutdown_sweep_assembly_pipeline!(sweep_pipeline, release_pipelined_operators)
         if coupled_system !== nothing

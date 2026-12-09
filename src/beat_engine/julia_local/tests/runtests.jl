@@ -1149,6 +1149,28 @@ end
             saving = coupled_fem_lane_saving_seconds(B, V, F).saving_s
             @test 0 <= saving <= min(B, F) + 1e-12
         end
+        # Split build: the closed-form period against the event recurrence of the driver's gates.
+        # a: FEM(i) done, d: dense(i) done, m: main loop reaches frequency i, s: solve(i) done.
+        function split_period(P, D, V, F; count=80)
+            a, d, m, s = zeros(count), zeros(count), zeros(count), zeros(count)
+            a[1] = P; d[1] = P + D; s[1] = d[1] + V
+            a[2] = d[1] + P; d[2] = max(a[2], s[1]) + D; m[2] = s[1] + F; s[2] = max(d[2], m[2]) + V
+            for i in 2:(count - 1)
+                a[i + 1] = max(a[i], m[i]) + P
+                d[i + 1] = max(a[i + 1], s[i]) + D
+                m[i + 1] = s[i] + F
+                s[i + 1] = max(d[i + 1], m[i + 1]) + V
+            end
+            return (s[count] - s[count - 20]) / 20
+        end
+        for P in (0.05, 0.35, 0.6), D in (0.05, 0.3), V in (0.0, 0.06, 0.3), F in (0.0, 0.08, 0.5)
+            model = coupled_fem_lane_saving_seconds(P + D, V, F; dense_s=D)
+            @test model.sequential_s - model.saving_s ≈ split_period(P, D, V, F) atol = 1e-9
+        end
+        # SAWMOD on B+C+E+G (2026-12-09 probe): FEM stage 0.35, dense 0.30, solve 0.06, tail 0.08.
+        split = coupled_fem_lane_saving_seconds(0.65, 0.06, 0.08; dense_s=0.30)
+        @test split.sequential_s - split.saving_s ≈ 0.395
+        @test split.saving_s > coupled_fem_lane_saving_seconds(0.65, 0.06, 0.08).saving_s
         lane_plan(timings; kwargs...) = coupled_fem_lane_plan(
             timings;
             remaining_frequencies=get(kwargs, :remaining, 39),
@@ -1165,6 +1187,8 @@ end
         short_tail = (build_s=0.9, solve_s=0.06, tail_s=0.02)
         @test lane_plan(long_tail).enabled && lane_plan(long_tail).reason == :model
         @test !lane_plan(short_tail).enabled && lane_plan(short_tail).reason == :model
+        # The same short tail hides most of the build once the FEM stage runs beside the dense part.
+        @test lane_plan(merge(short_tail, (dense_s=0.3,))).enabled
         @test lane_plan(long_tail; backend=:cpu).reason == :backend
         @test lane_plan(long_tail; available=600 * 2^20).reason == :memory
         @test lane_plan(long_tail; threads=1).reason == :single_thread
