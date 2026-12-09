@@ -3292,7 +3292,15 @@ function solve_request_impl(request; event_mode=false)
             hasproperty(condensation, :backend) && condensation.backend == :mumps_seq
         notify(lane_fem_done[frequency_index])
     end
-    build_frequency = (frequency_index, dense_gate=nothing) -> try
+    # Every build gets a gate closure of the same type (ungated ones return at once), so the lane's
+    # builds reuse the specialization the sequential first frequency compiled.
+    lane_dense_gate = (frequency_index, gated) -> begin
+        gated || return nothing
+        wait(lane_solve_done[frequency_index - 1])
+        lane_aborted[] && error("Coupled FEM lane stopped before frequency $frequency_index's dense stage.")
+        return nothing
+    end
+    build_frequency = (frequency_index, gated=false) -> try
         build_started = time_ns()
         frequency_hz = FloatType(request["frequencies_hz"][frequency_index])
         println(stderr, "Coupled $(precision_name)/$(bem_backend): assembling $(frequency_hz) Hz")
@@ -3342,7 +3350,7 @@ function solve_request_impl(request; event_mode=false)
                     isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)),
                 bem_operators=pipeline_candidate ? () -> claim_bem_operators(frequency_index) : nothing,
                 fem_stage_done=condensation -> lane_fem_stage_done(frequency_index, condensation),
-                dense_gate=dense_gate,
+                dense_gate=() -> lane_dense_gate(frequency_index, gated),
             )
         else
             build_coupled_system(
@@ -3386,10 +3394,7 @@ function solve_request_impl(request; event_mode=false)
         previous = next - 1
         wait(lane_fem_done[previous])
         lane_fem_split_safe[previous] || wait(lane_solve_done[previous])
-        lane_aborted[] ? nothing : build_frequency(next, () -> begin
-            wait(lane_solve_done[previous])
-            lane_aborted[] && error("Coupled FEM lane stopped before frequency $next's dense stage.")
-        end)
+        lane_aborted[] ? nothing : build_frequency(next, true)
     end
     try
         # CPU exterior fields use BLAB_BEAT_CPU_FIELD_KERNEL (default simd), as exterior-only solves do.
@@ -3475,14 +3480,17 @@ function solve_request_impl(request; event_mode=false)
                 if sweep_pipeline_plan !== nothing && sweep_pipeline_plan.enabled
                     lock(bem_source_lock) do
                         # A build ahead (FEM lane) that already chose to assemble its own operators keeps
-                        # them; the producer starts after it, once that assembly is off the GPU (its FEM
-                        # stage is collected after its BEM stage).
+                        # them; the producer's first step waits until that assembly is off the GPU (its
+                        # FEM stage is collected after its BEM stage).
                         claimed = bem_source_claimed[]
-                        claimed > frequency_index && wait(lane_fem_done[claimed])
+                        producer_gate = claimed > frequency_index ? lane_fem_done[claimed] : nothing
                         if claimed < length(pipeline_frequencies)
                             sweep_pipeline_start = claimed + 1
                             sweep_pipeline = start_sweep_assembly_pipeline(
-                                step -> produce_operators(sweep_pipeline_start + step - 1),
+                                step -> begin
+                                    step == 1 && producer_gate !== nothing && wait(producer_gate)
+                                    produce_operators(sweep_pipeline_start + step - 1)
+                                end,
                                 length(pipeline_frequencies) - claimed,
                                 1,
                                 release_pipelined_operators,
