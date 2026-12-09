@@ -1712,6 +1712,69 @@ end
     @test_throws ArgumentError refined \ bad_rhs
 end
 
+@testset "Blocked Float32 LU and implicit flux products" begin
+    CC = BeatEngineCoupledCondensed
+    Random.seed!(20261209)
+    relative(reference, candidate) = norm(candidate - reference) / norm(reference)
+    # More than two panels, the last one partial; pivots chosen across panels.
+    n = 1100
+    dense32 = randn(ComplexF32, n, n)
+    blocked = CC._blocked_lu!(copy(dense32))
+    @test issuccess(blocked)
+    unblocked = lu!(copy(dense32); check=false)
+    @test relative(dense32[blocked.p, :], blocked.L * blocked.U) <=
+          2 * relative(dense32[unblocked.p, :], unblocked.L * unblocked.U)
+    rhs32 = randn(ComplexF32, n, 2)
+    @test relative(lu(ComplexF64.(dense32)) \ ComplexF64.(rhs32), ComplexF64.(blocked \ rhs32)) < 1e-3
+    # A zero column is reported as LAPACK does (the first zero pivot), not hidden.
+    singular32 = copy(dense32); singular32[:, 700] .= 0
+    @test CC._blocked_lu!(singular32).info == 700
+    # One panel or less is plain `lu!`.
+    small = randn(ComplexF32, 300, 300)
+    @test CC._blocked_lu!(copy(small)).factors == lu!(copy(small); check=false).factors
+
+    # The full system is `base` plus coupling * schur on (rows, columns); columns may repeat
+    # (two interface vertices on one BEM vertex). Kept implicit, the refined solve must match a
+    # Float64 LU of the full matrix to its backward error.
+    m = 400
+    basis = qr(randn(ComplexF64, m, m)).Q
+    base = Matrix(basis * Diagonal(ComplexF64.(exp10.(range(0, -4; length=m)))) * qr(randn(ComplexF64, m, m)).Q')
+    rows = 1:300
+    parts = map(((31:60), [101, 102, 102, 140, 141])) do columns
+        coupling = randn(ComplexF64, length(rows), 7)
+        schur = 1e-3 .* randn(ComplexF64, 7, length(columns))
+        (columns=collect(columns), coupling=coupling, coupling32=ComplexF32.(coupling), schur=schur)
+    end
+    full = copy(base)
+    for part in parts
+        product = part.coupling * part.schur
+        for (local_column, column) in enumerate(part.columns)
+            full[rows, column] .+= product[:, local_column]
+        end
+    end
+    rhs = randn(ComplexF64, m, 3)
+    reference = lu(full) \ rhs
+    implicit = CC.RefinedDenseLU(copy(base); correction=(rows=rows, parts=parts))
+    solution = implicit \ rhs
+    @test relative(reference, solution) < 1e-9
+    @test implicit.backward_error <= 1
+    @test relative(opnorm(full, Inf), implicit.matrix_norm) < 1e-6
+    @test CC.dense_solver_diagnostics((factorization=implicit,))["dense_flux_products"] == "implicit"
+    @test CC.dense_solver_diagnostics((factorization=CC.RefinedDenseLU(full),))["dense_flux_products"] == "explicit"
+    # A fallback adds the products to the matrix first, so it factors the full system.
+    huge = CC.RefinedDenseLU(base .* 1e40; correction=(rows=rows, parts=[(; part..., coupling=part.coupling .* 1e40,
+        coupling32=ComplexF32.(part.coupling)) for part in parts]))
+    @test !isnothing(huge.fallback) && isnothing(huge.correction)
+    scaled_full = base .* 1e40
+    for part in parts
+        product = (part.coupling .* 1e40) * part.schur
+        for (local_column, column) in enumerate(part.columns)
+            scaled_full[rows, column] .+= product[:, local_column]
+        end
+    end
+    @test relative(lu(scaled_full) \ rhs, huge \ rhs) < 1e-10
+end
+
 @testset "Double-precision FEM matrices (BLAB_COUPLED_FEM_FLOAT64)" begin
     mesh32 = load_gmsh41_volume(joinpath(CONDENSED_FIXTURE_ROOT, "femvolume.msh"), Float32(0.001))
     vertex_count = length(mesh32.vertices)

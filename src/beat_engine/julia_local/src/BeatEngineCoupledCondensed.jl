@@ -184,6 +184,18 @@ _dense_double_assembly(bem_backend::Symbol=:cpu) =
 const DENSE_REFINEMENT_MAX_ITERATIONS = 10
 
 """
+`BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS` (unset or `auto` on CPU and Metal): with the flux interface
+elimination and `RefinedDenseLU`, leave the elimination's `B_q W` products out of the Float64
+matrix. They enter the Float32 matrix that is factored, formed there in Float32, and every Float64
+residual applies them as `B_q (W x)`, which costs a few thin products per solve instead of a
+system-size `zgemm` per frequency. The Float64 solution meets the same backward-error test; a
+fallback to the Float64 LU adds the products to the matrix first.
+"""
+_implicit_flux_products_mode(bem_backend::Symbol=:cpu) =
+    _coupled_mode("BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS", bem_backend; cpu_default=:auto)
+_implicit_flux_products_enabled(bem_backend::Symbol=:cpu) = _implicit_flux_products_mode(bem_backend) != :off
+
+"""
     RefinedDenseLU(matrix)
 
 Single-precision LU of a double-precision dense system, solved by iterative refinement:
@@ -216,6 +228,9 @@ mutable struct RefinedDenseLU
     iterations::Int
     fallback_reason::Union{Nothing,String}
     backward_error::Float64
+    # Flux-elimination products kept out of `matrix` (`_implicit_flux_products_enabled`): the full
+    # system is `matrix` plus, for each part, `coupling * schur` added to `matrix[rows, columns]`.
+    correction::Any
 end
 
 """
@@ -230,7 +245,7 @@ separate maximum another 0.04 s. Here each row's sum still adds its columns in o
 `opnorm` does, so the norm is bit-identical; a maximum does not depend on order. `inf_norm` and
 `max_abs` are only meaningful when `finite` holds.
 """
-function _dense_matrix_scan(matrix::Matrix{ComplexF64})
+function _dense_matrix_scan(matrix::Union{Matrix{ComplexF64},Matrix{ComplexF32}})
     rows, columns = size(matrix)
     rows == 0 && return (finite=true, inf_norm=0.0, max_abs=0.0)
     band_count = clamp(cld(rows, 64), 1, Threads.nthreads())
@@ -259,29 +274,138 @@ function _dense_matrix_scan(matrix::Matrix{ComplexF64})
     )
 end
 
-function RefinedDenseLU(matrix::Matrix{ComplexF64})
-    scan = _dense_matrix_scan(matrix)
-    scan.finite || throw(ArgumentError("dense coupled matrix has non-finite entries"))
-    refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN)
-    if scan.max_abs > floatmax(Float32)
-        _dense_fall_back!(refined, "an entry is outside the Float32 range")
+function RefinedDenseLU(matrix::Matrix{ComplexF64}; correction=nothing)
+    if isnothing(correction)
+        scan = _dense_matrix_scan(matrix)
+        scan.finite || throw(ArgumentError("dense coupled matrix has non-finite entries"))
+        refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN, nothing)
+        scan.max_abs > floatmax(Float32) &&
+            return _dense_fall_back!(refined, "an entry is outside the Float32 range")
+        narrowed = ComplexF32.(matrix)
     else
-        candidate = lu!(ComplexF32.(matrix); check=false)
-        if issuccess(candidate) && all(isfinite, candidate.factors)
-            refined.factor = candidate
-        else
-            _dense_fall_back!(refined, "the Float32 factorization is singular or not finite")
+        # The products enter only the Float32 copy. Its norm stands in for the full matrix's in the
+        # stopping test (the two differ by Float32 rounding, ~1e-7 relative).
+        narrowed = _narrowed_with_flux_products(matrix, correction)
+        scan = _dense_matrix_scan(narrowed)
+        refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN,
+            (rows=correction.rows, parts=[(columns=part.columns, coupling=part.coupling, schur=part.schur)
+                                          for part in correction.parts]))
+        if !scan.finite
+            # Non-finite in Float32: a non-finite entry, or one outside the Float32 range.
+            _materialize_flux_products!(refined)
+            full = _dense_matrix_scan(matrix)
+            full.finite || throw(ArgumentError("dense coupled matrix has non-finite entries"))
+            refined.matrix_norm = full.inf_norm
+            return _dense_fall_back!(refined, "an entry is outside the Float32 range")
         end
     end
+    candidate = _blocked_lu!(narrowed)
+    if issuccess(candidate) && all(isfinite, candidate.factors)
+        refined.factor = candidate
+    else
+        _dense_fall_back!(refined, "the Float32 factorization is singular or not finite")
+    end
     return refined
+end
+
+"""
+    _narrowed_with_flux_products(matrix, correction) -> Matrix{ComplexF32}
+
+`ComplexF32.(matrix)` with each correction part's product `coupling32 * schur` added to its
+columns, formed in Float32 (one `cgemm` per part through `_host_gemm!`). `+=`: two interface
+vertices from different FEM domains may share a BEM column.
+"""
+function _narrowed_with_flux_products(matrix::Matrix{ComplexF64}, correction)
+    narrowed = ComplexF32.(matrix)
+    for part in correction.parts
+        product = Matrix{ComplexF32}(undef, length(correction.rows), length(part.columns))
+        _host_gemm!(product, part.coupling32, ComplexF32.(part.schur), one(ComplexF32), zero(ComplexF32))
+        for (local_column, column) in enumerate(part.columns)
+            @views narrowed[correction.rows, column] .+= product[:, local_column]
+        end
+    end
+    return narrowed
+end
+
+# Add the implicit products to `matrix` in Float64 (the fallback factors the full matrix).
+function _materialize_flux_products!(factorization::RefinedDenseLU)
+    correction = factorization.correction
+    isnothing(correction) && return factorization
+    for part in correction.parts
+        product = _host_zgemm(part.coupling, part.schur)
+        for (local_column, column) in enumerate(part.columns)
+            @views factorization.matrix[correction.rows, column] .+= product[:, local_column]
+        end
+    end
+    factorization.correction = nothing
+    return factorization
+end
+
+# `residual -= Σ coupling * (schur * solution[columns, :])` on the correction's rows: the products'
+# share of `A x`, applied without forming them.
+function _subtract_flux_products!(residual, correction, solution)
+    isnothing(correction) && return residual
+    for part in correction.parts
+        projected = part.schur * solution[part.columns, :]
+        mul!(view(residual, correction.rows, :), part.coupling, projected, -one(ComplexF64), one(ComplexF64))
+    end
+    return residual
 end
 
 function _dense_fall_back!(factorization::RefinedDenseLU, reason::AbstractString)
     factorization.fallback_reason = "Float32 LU with refinement fell back to a Float64 LU: " * reason
     @warn factorization.fallback_reason
     factorization.factor = nothing
+    _materialize_flux_products!(factorization)
     factorization.fallback = lu(factorization.matrix)
     return factorization
+end
+
+const DENSE_LU_PANEL = 512
+
+"""
+    _blocked_lu!(A) -> LU
+
+`lu!(A; check=false)` for a `ComplexF32` matrix, right-looking and blocked so nearly all of its
+work is one large `cgemm` per 512-column panel through `_host_gemm!`; the panels (`getrf`),
+row swaps and `trsm` stay in Julia's LAPACK. Same partial pivoting (each panel pivots over every
+remaining row), different rounding. On an M1 Pro at the 3,116-unknown Multi_region_SAWMOD order
+it takes 0.17 s against `lu!`'s 0.31 s on OpenBLAS. Without an Accelerate `cgemm`
+(`BLAB_COUPLED_HOST_ZGEMM=blas`, other platforms), or at most one panel, it is `lu!`.
+"""
+function _blocked_lu!(A::Matrix{ComplexF32}; panel::Int=DENSE_LU_PANEL)
+    n = LinearAlgebra.checksquare(A)
+    (n <= panel || _host_gemm_symbol(ComplexF32) == C_NULL) && return lu!(A; check=false)
+    pivots = Vector{LinearAlgebra.BlasInt}(undef, n)
+    info = 0
+    for first_column in 1:panel:n
+        last_column = min(first_column + panel - 1, n)
+        block = first_column:last_column
+        _, panel_pivots, panel_info = LAPACK.getrf!(view(A, first_column:n, block); check=false)
+        panel_info > 0 && info == 0 && (info = panel_info + first_column - 1)
+        for (offset, pivot) in enumerate(panel_pivots)
+            pivots[first_column + offset - 1] = pivot + first_column - 1
+        end
+        _swap_rows!(A, pivots, block, 1:(first_column - 1))
+        if last_column < n
+            trailing = (last_column + 1):n
+            _swap_rows!(A, pivots, block, trailing)
+            BLAS.trsm!('L', 'L', 'N', 'U', one(ComplexF32), view(A, block, block), view(A, block, trailing))
+            _host_gemm!(view(A, trailing, trailing), view(A, trailing, block), view(A, block, trailing),
+                -one(ComplexF32), one(ComplexF32))
+        end
+    end
+    return LU(A, pivots, LinearAlgebra.BlasInt(info))
+end
+
+# LAPACK `laswp` on `columns`: rows `rows` swapped with their pivots, in order.
+function _swap_rows!(A::Matrix, pivots, rows, columns)
+    @inbounds for column in columns, row in rows
+        pivot = pivots[row]
+        pivot == row && continue
+        A[row, column], A[pivot, column] = A[pivot, column], A[row, column]
+    end
+    return A
 end
 
 Base.size(factorization::RefinedDenseLU, dims...) = size(factorization.matrix, dims...)
@@ -300,6 +424,7 @@ end
 function _dense_residual!(residual, factorization::RefinedDenseLU, target, solution)
     copyto!(residual, target)
     mul!(residual, factorization.matrix, solution, -one(ComplexF64), one(ComplexF64))
+    _subtract_flux_products!(residual, factorization.correction, solution)
     return residual
 end
 
@@ -356,6 +481,7 @@ function dense_solver_diagnostics(system)
             "dense_refinement_iterations" => factorization.iterations,
             "dense_refinement_fallback_reason" => factorization.fallback_reason,
             "dense_refinement_backward_error" => isnan(factorization.backward_error) ? nothing : factorization.backward_error,
+            "dense_flux_products" => isnothing(factorization.correction) ? "explicit" : "implicit",
         )
     end
     kind = factorization isa LinearAlgebra.LU ? "lu_" * lowercase(string(real(eltype(factorization)))) : nothing
@@ -364,6 +490,7 @@ function dense_solver_diagnostics(system)
         "dense_refinement_iterations" => 0,
         "dense_refinement_fallback_reason" => nothing,
         "dense_refinement_backward_error" => nothing,
+        "dense_flux_products" => "explicit",
     )
 end
 
@@ -884,34 +1011,41 @@ function _flux_mass_presolve(operator, schur::AbstractMatrix, motion_columns::Ab
 end
 
 const _ACCELERATE_ZGEMM = Ref{Ptr{Cvoid}}(C_NULL)
+const _ACCELERATE_CGEMM = Ref{Ptr{Cvoid}}(C_NULL)
 const _ACCELERATE_ZGEMM_LOOKED_UP = Ref(false)
 const _ACCELERATE_ZGEMM_LOCK = ReentrantLock()
 
-# Apple Accelerate's ILP64 "new LAPACK" `zgemm` (macOS 13.3+), or C_NULL. The legacy unsuffixed
-# entry points are never used: they are not safe under concurrent calls. The lookup and its result
-# are guarded by one lock, so concurrent first callers see either nothing yet or the final pointer.
-function _accelerate_zgemm()
+# Apple Accelerate's ILP64 "new LAPACK" `zgemm` / `cgemm` (macOS 13.3+), or C_NULL. The legacy
+# unsuffixed entry points are never used: they are not safe under concurrent calls. The lookup and
+# its result are guarded by one lock, so concurrent first callers see either nothing yet or the
+# final pointers.
+function _accelerate_gemm(::Type{T}) where {T<:Union{ComplexF32,ComplexF64}}
     lock(_ACCELERATE_ZGEMM_LOCK) do
         if !_ACCELERATE_ZGEMM_LOOKED_UP[]
             if Sys.isapple() && Sys.ARCH === :aarch64
                 handle = Base.Libc.Libdl.dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate";
                     throw_error=false)
                 if handle !== nothing
-                    symbol = Base.Libc.Libdl.dlsym(handle, "zgemm\$NEWLAPACK\$ILP64"; throw_error=false)
-                    _ACCELERATE_ZGEMM[] = symbol === nothing ? C_NULL : symbol
+                    zgemm = Base.Libc.Libdl.dlsym(handle, "zgemm\$NEWLAPACK\$ILP64"; throw_error=false)
+                    cgemm = Base.Libc.Libdl.dlsym(handle, "cgemm\$NEWLAPACK\$ILP64"; throw_error=false)
+                    _ACCELERATE_ZGEMM[] = zgemm === nothing ? C_NULL : zgemm
+                    _ACCELERATE_CGEMM[] = cgemm === nothing ? C_NULL : cgemm
                 end
             end
             _ACCELERATE_ZGEMM_LOOKED_UP[] = true
         end
-        return _ACCELERATE_ZGEMM[]
+        return T === ComplexF32 ? _ACCELERATE_CGEMM[] : _ACCELERATE_ZGEMM[]
     end
 end
+
+_accelerate_zgemm() = _accelerate_gemm(ComplexF64)
 
 # A package image stores the pointer as C_NULL but keeps the flag, so a fresh process would never
 # look it up again. Reset both in every new process and after a precompile workload.
 function reset_accelerate_zgemm!()
     lock(_ACCELERATE_ZGEMM_LOCK) do
         _ACCELERATE_ZGEMM[] = C_NULL
+        _ACCELERATE_CGEMM[] = C_NULL
         _ACCELERATE_ZGEMM_LOOKED_UP[] = false
     end
     return nothing
@@ -920,23 +1054,28 @@ end
 __init__() = reset_accelerate_zgemm!()
 
 """
-`BLAB_COUPLED_HOST_ZGEMM` (`auto`, `accelerate`, `blas`): the library for the large ComplexF64
-interface products of the flux elimination (`B_q W`, `B_q V`). `auto` uses Apple Accelerate's
-ILP64 `zgemm` on Apple Silicon when its new-LAPACK entry point exists, and Julia's BLAS
+`BLAB_COUPLED_HOST_ZGEMM` (`auto`, `accelerate`, `blas`): the library for the large host
+products of the condensed coupled system: the ComplexF64 interface products of the flux
+elimination (`B_q W`, `B_q V`), and the ComplexF32 ones of the dense factorization (the Float32
+flux products, the trailing updates of `_blocked_lu!`). `auto` uses Apple Accelerate's ILP64
+`zgemm` / `cgemm` on Apple Silicon when their new-LAPACK entry points exist, and Julia's BLAS
 elsewhere. On an M1 Max, at the products' shapes (about 3,100 x k by k x k, k = 300-1,200),
-Accelerate measured 2.0-2.5x faster than OpenBLAS with eight threads, agreeing to 1e-15
-relative. Only these products change library; Julia's BLAS is untouched.
+Accelerate's `zgemm` measured 2.0-2.5x faster than OpenBLAS with eight threads, agreeing to 1e-15
+relative; on an M1 Pro its `cgemm` is 4.8-5.4x faster than OpenBLAS's at those shapes. Only these
+products change library; Julia's BLAS (and so every LAPACK call) is untouched.
 """
-function _host_zgemm_symbol()
+function _host_gemm_symbol(::Type{T}=ComplexF64) where {T<:Union{ComplexF32,ComplexF64}}
     raw = lowercase(strip(get(ENV, "BLAB_COUPLED_HOST_ZGEMM", "auto")))
     raw in ("auto", "accelerate", "blas") ||
         error("Unsupported BLAB_COUPLED_HOST_ZGEMM value: $raw. Expected auto, accelerate, or blas.")
     raw == "blas" && return C_NULL
-    symbol = _accelerate_zgemm()
+    symbol = _accelerate_gemm(T)
     raw == "accelerate" && symbol == C_NULL &&
-        error("BLAB_COUPLED_HOST_ZGEMM=accelerate, but Accelerate's new-LAPACK zgemm is not available.")
+        error("BLAB_COUPLED_HOST_ZGEMM=accelerate, but Accelerate's new-LAPACK $(T === ComplexF32 ? "c" : "z")gemm is not available.")
     return symbol
 end
+
+_host_zgemm_symbol() = _host_gemm_symbol(ComplexF64)
 
 """
 `"accelerate"` or `"blas"`: the library `_host_zgemm` selects for ComplexF64 products (a product
@@ -977,6 +1116,33 @@ function _host_zgemm(A::AbstractMatrix, B::AbstractMatrix)
          Ref{Int64}, Ptr{ComplexF64}, Ref{Int64}, Ref{ComplexF64}, Ptr{ComplexF64}, Ref{Int64}),
         UInt8('N'), UInt8('N'), m, n, k, one(ComplexF64), pointer(A), stride(A, 2),
         pointer(B), stride(B, 2), zero(ComplexF64), pointer(C), max(1, m))
+    return C
+end
+
+"""
+    _host_gemm!(C, A, B, alpha, beta) -> C
+
+`C = alpha A B + beta C` through `_host_gemm_symbol(T)`, for `ComplexF32` or `ComplexF64` operands
+(views included) with unit row stride and a column stride at least the row count. Anything else,
+or no Accelerate symbol, takes `mul!`.
+"""
+function _host_gemm!(C::AbstractMatrix{T}, A::AbstractMatrix{T}, B::AbstractMatrix{T}, alpha::T, beta::T) where {T<:Union{ComplexF32,ComplexF64}}
+    m, k = size(A)
+    n = size(B, 2)
+    k == size(B, 1) && (m, n) == size(C) ||
+        throw(DimensionMismatch("C is $(size(C)), A is $(size(A)), B is $(size(B))"))
+    symbol = _host_gemm_symbol(T)
+    (symbol == C_NULL || !(A isa StridedMatrix) || !(B isa StridedMatrix) || !(C isa StridedMatrix) ||
+     stride(A, 1) != 1 || stride(B, 1) != 1 || stride(C, 1) != 1 ||
+     stride(A, 2) < max(1, m) || stride(B, 2) < max(1, k) || stride(C, 2) < max(1, m)) &&
+        return mul!(C, A, B, alpha, beta)
+    (m == 0 || n == 0) && return C
+    k == 0 && return iszero(beta) ? fill!(C, zero(T)) : rmul!(C, beta)
+    GC.@preserve A B C ccall(symbol, Cvoid,
+        (Ref{UInt8}, Ref{UInt8}, Ref{Int64}, Ref{Int64}, Ref{Int64}, Ref{T}, Ptr{T},
+         Ref{Int64}, Ptr{T}, Ref{Int64}, Ref{T}, Ptr{T}, Ref{Int64}),
+        UInt8('N'), UInt8('N'), m, n, k, alpha, pointer(A), stride(A, 2),
+        pointer(B), stride(B, 2), beta, pointer(C), stride(C, 2))
     return C
 end
 
@@ -2319,6 +2485,8 @@ function build_condensed_coupled_system(
     force_factor = T[transducer.bl_n_per_a for transducer in transducers]
 
     coupled = zeros(Complex{dense_type}, system_count, system_count)
+    refined_dense = dense_type === Float64 && T !== Float64 && _dense_refinement_enabled(bem_backend)
+    flux_correction = nothing
     interface_elimination_s = 0.0
     elimination = nothing
     # The Schur complement takes the slot the full FEM block occupies in the monolithic
@@ -2420,10 +2588,27 @@ function build_condensed_coupled_system(
                 fem_stage_presolve
             end
             interface_block = _split_timed!(() -> ComplexF64.(bem_interface_block), elimination_split, :block_convert)
-            _flux_block_products!(
-                coupled, bem_range, bem_columns, mass_operator, presolve.schur_blocks, interface_block,
-                elimination_split,
-            )
+            if refined_dense && bem_interface_block isa Matrix{ComplexF32} && _implicit_flux_products_enabled(bem_backend)
+                # The products are formed in Float32 inside the dense factorization instead.
+                flux_correction = (
+                    rows=bem_range,
+                    parts=[
+                        (
+                            columns=bem_columns[block.rows],
+                            coupling=block.contiguous ? view(interface_block, :, first(block.dofs):last(block.dofs)) :
+                                     interface_block[:, block.dofs],
+                            coupling32=block.contiguous ? view(bem_interface_block, :, first(block.dofs):last(block.dofs)) :
+                                       bem_interface_block[:, block.dofs],
+                            schur=schur_block,
+                        ) for (block, schur_block) in zip(mass_operator.blocks, presolve.schur_blocks)
+                    ],
+                )
+            else
+                _flux_block_products!(
+                    coupled, bem_range, bem_columns, mass_operator, presolve.schur_blocks, interface_block,
+                    elimination_split,
+                )
+            end
             if transducer_count > 0
                 motion_coupling = _split_timed!(
                     () -> _host_zgemm(interface_block, presolve.motion_solution), elimination_split, :product,
@@ -2484,8 +2669,7 @@ function build_condensed_coupled_system(
     block_assembly_s = (time_ns() - block_assembly_started) / 1.0e9
 
     coupled_factorization_started = time_ns()
-    factorization = dense_type === Float64 && T !== Float64 && _dense_refinement_enabled(bem_backend) ?
-                    RefinedDenseLU(coupled) : lu!(coupled)
+    factorization = refined_dense ? RefinedDenseLU(coupled; correction=flux_correction) : lu!(coupled)
     coupled_factorization_s = (time_ns() - coupled_factorization_started) / 1.0e9
 
     return (
