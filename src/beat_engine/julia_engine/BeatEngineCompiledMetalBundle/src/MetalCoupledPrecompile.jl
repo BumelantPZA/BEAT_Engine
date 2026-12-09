@@ -353,6 +353,14 @@ function metal_coupled_host_signatures(types)
             (types.system, types.solution, Vector{UnitRange{Int}}); include_other=Bool)
     add(cc.interface_mass_diagnostics, (types.system,))
     add(cc.dense_solver_diagnostics, (types.system,))
+    # The refined dense factorization with implicit flux products, and the blocked Float32 LU, which
+    # the workload's small system (one panel) never reaches.
+    # A constructor: `add` would name it by `typeof` (DataType), so give its type directly.
+    for correction in (cc.FluxProductCorrection, Nothing)
+        push!(signatures, (Core.kwcall, (_metal_namedtuple_type((; correction=correction)),
+            Type{cc.RefinedDenseLU}, Matrix{ComplexF64})))
+    end
+    add(cc._blocked_lu!, (Matrix{ComplexF32},); kind=Symbol)
     add(_condensed_split_timings, (types.system, Vector{types.solution}))
     add(merge, (types.base, types.quadrature_bundle))
     for type in (types.prepared, types.system, types.cache)
@@ -507,7 +515,12 @@ function metal_coupled_closure_types(types=metal_coupled_types())
     dense_scan_band = metal_captured_closure_type(cc, (; matrix=Matrix{ComplexF64}, columns=Int))
     dense_scan_task = dense_scan_band === nothing ? nothing :
         metal_captured_closure_type(cc, (; band=UnitRange{Int}, scan_band=dense_scan_band))
-    return (; timed_flux, timed_dense, solution_parts, fem_stage, fem_task, dense_scan_band, dense_scan_task)
+    # The same scan on the Float32 matrix that carries the implicit flux products.
+    dense_scan_band32 = metal_captured_closure_type(cc, (; matrix=Matrix{ComplexF32}, columns=Int))
+    dense_scan_task32 = dense_scan_band32 === nothing ? nothing :
+        metal_captured_closure_type(cc, (; band=UnitRange{Int}, scan_band=dense_scan_band32))
+    return (; timed_flux, timed_dense, solution_parts, fem_stage, fem_task, dense_scan_band, dense_scan_task,
+        dense_scan_band32, dense_scan_task32)
 end
 
 function metal_coupled_runtime_signatures()
@@ -525,6 +538,7 @@ function metal_coupled_runtime_signatures(types)
     # Entries whose closure could not be resolved are skipped (see metal_captured_closure_type).
     closures.fem_task === nothing || push!(signatures, Tuple{closures.fem_task})
     closures.dense_scan_task === nothing || push!(signatures, Tuple{closures.dense_scan_task})
+    closures.dense_scan_task32 === nothing || push!(signatures, Tuple{closures.dense_scan_task32})
     closures.timed_flux === nothing ||
         push!(signatures, Tuple{typeof(cc._split_timed!), closures.timed_flux, Dict{Symbol,Float64}, Symbol})
     closures.timed_dense === nothing ||

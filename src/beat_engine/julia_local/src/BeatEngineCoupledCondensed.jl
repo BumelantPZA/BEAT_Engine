@@ -184,19 +184,66 @@ _dense_double_assembly(bem_backend::Symbol=:cpu) =
 const DENSE_REFINEMENT_MAX_ITERATIONS = 10
 
 """
-`BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS` (unset or `auto` on CPU and Metal): with the flux interface
-elimination and `RefinedDenseLU`, leave the elimination's `B_q W` products out of the Float64
-matrix. They enter the Float32 matrix that is factored, formed there in Float32, and every Float64
-residual applies them as `B_q (W x)`, which costs a few thin products per solve instead of a
-system-size `zgemm` per frequency. The Float64 solution meets the same backward-error test; a
-fallback to the Float64 LU adds the products to the matrix first.
+`BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS` (unset or `auto` on CPU and Metal; `0` restores the explicit
+products): with the flux interface elimination and `RefinedDenseLU`, leave the elimination's
+`B_q W` products out of the Float64 matrix. They enter the Float32 matrix that is factored, formed
+there in Float32, and every Float64 residual applies them as `B_q (W x)`. The Float64 solution meets
+the same backward-error test; a fallback to the Float64 LU adds the products to the matrix first.
+
+Why on by default, on any machine: for an `n`-row system, a component with `k` interface dofs and
+`m` right-hand sides, the explicit path pays one `n k²` ComplexF64 product per frequency; the
+implicit one pays `n k²` in ComplexF32 once plus `(n k + k²) m` per refinement step. With
+`m` (drives) and the step count (two on Multi_region_SAWMOD) far below `k` (hundreds), the implicit
+path does less work whatever the machine. The products then shape only the Float32 factor, which
+preconditions the refinement; the residual applies them in Float64, so the solve converges to the
+same Float64 system as before and the outputs move at its backward-error level, not by Float32
+rounding of the products.
 """
 _implicit_flux_products_mode(bem_backend::Symbol=:cpu) =
     _coupled_mode("BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS", bem_backend; cpu_default=:auto)
 _implicit_flux_products_enabled(bem_backend::Symbol=:cpu) = _implicit_flux_products_mode(bem_backend) != :off
 
 """
-    RefinedDenseLU(matrix)
+    FluxProductPart(columns, coupling_parent, coupling32_parent, dofs, schur)
+
+One FEM component's share of the flux elimination's products: `B_q[:, dofs] * schur` lands on the
+dense matrix's `columns` (rows: `FluxProductCorrection.rows`). `B_q[:, dofs]` is read as
+`view(coupling_parent, :, dofs)` in Float64 and `view(coupling32_parent, :, dofs)` in Float32: the
+whole interface block for a contiguous dof range, a copy of its columns otherwise. Concrete field
+types keep every use inferred, so the compiled bundles cover them.
+"""
+struct FluxProductPart
+    columns::Vector{Int}
+    coupling_parent::Matrix{ComplexF64}
+    coupling32_parent::Matrix{ComplexF32}
+    dofs::UnitRange{Int}
+    schur::Matrix{ComplexF64}
+end
+
+struct FluxProductCorrection
+    rows::UnitRange{Int}
+    parts::Vector{FluxProductPart}
+end
+
+_coupling(part::FluxProductPart) = view(part.coupling_parent, :, part.dofs)
+_coupling32(part::FluxProductPart) = view(part.coupling32_parent, :, part.dofs)
+
+function FluxProductPart(columns::AbstractVector{<:Integer}, block, interface_block::Matrix{ComplexF64},
+                         interface_block32::Matrix{ComplexF32}, schur::AbstractMatrix)
+    schur64 = convert(Matrix{ComplexF64}, schur)
+    block.contiguous && return FluxProductPart(collect(Int, columns), interface_block, interface_block32,
+        first(block.dofs):last(block.dofs), schur64)
+    return FluxProductPart(collect(Int, columns), interface_block[:, block.dofs], interface_block32[:, block.dofs],
+        1:length(block.dofs), schur64)
+end
+
+# The same parts without their Float32 copies, which are only read while the factored matrix is formed.
+_without_float32(correction::FluxProductCorrection) = FluxProductCorrection(correction.rows,
+    [FluxProductPart(part.columns, part.coupling_parent, Matrix{ComplexF32}(undef, 0, 0), part.dofs, part.schur)
+     for part in correction.parts])
+
+"""
+    RefinedDenseLU(matrix; correction=nothing)
 
 Single-precision LU of a double-precision dense system, solved by iterative refinement:
 `x ← x + F32⁻¹ (b - A x)` with the residual in `ComplexF64`. Each step contracts the error by
@@ -230,7 +277,10 @@ mutable struct RefinedDenseLU
     backward_error::Float64
     # Flux-elimination products kept out of `matrix` (`_implicit_flux_products_enabled`): the full
     # system is `matrix` plus, for each part, `coupling * schur` added to `matrix[rows, columns]`.
-    correction::Any
+    correction::Union{Nothing,FluxProductCorrection}
+    # The Float32 LU that ran (`_dense_lu_kind`): `:blocked`, `:lapack`, or `:none` when the
+    # matrix went straight to the Float64 fallback.
+    dense_lu::Symbol
 end
 
 """
@@ -274,32 +324,38 @@ function _dense_matrix_scan(matrix::Union{Matrix{ComplexF64},Matrix{ComplexF32}}
     )
 end
 
-function RefinedDenseLU(matrix::Matrix{ComplexF64}; correction=nothing)
+function RefinedDenseLU(matrix::Matrix{ComplexF64}; correction::Union{Nothing,FluxProductCorrection}=nothing)
     if isnothing(correction)
         scan = _dense_matrix_scan(matrix)
         scan.finite || throw(ArgumentError("dense coupled matrix has non-finite entries"))
-        refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN, nothing)
+        refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN, nothing, :none)
         scan.max_abs > floatmax(Float32) &&
             return _dense_fall_back!(refined, "an entry is outside the Float32 range")
         narrowed = ComplexF32.(matrix)
     else
         # The products enter only the Float32 copy. Its norm stands in for the full matrix's in the
-        # stopping test (the two differ by Float32 rounding, ~1e-7 relative).
+        # stopping test. The two differ by the Float32 rounding of the products, about
+        # k eps(Float32) |B_q| |W| per entry, which cancellation in `B_q W` (low frequencies) can
+        # make larger than eps(Float32) |B_q W|; it still moves the threshold by far less than
+        # 1e-3 relative, and the residual it is compared with is exact in Float64.
         narrowed = _narrowed_with_flux_products(matrix, correction)
         scan = _dense_matrix_scan(narrowed)
         refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN,
-            (rows=correction.rows, parts=[(columns=part.columns, coupling=part.coupling, schur=part.schur)
-                                          for part in correction.parts]))
-        if !scan.finite
-            # Non-finite in Float32: a non-finite entry, or one outside the Float32 range.
+            _without_float32(correction), :none)
+        if !scan.finite || scan.max_abs > floatmax(Float32)
+            # Non-finite in Float32: a non-finite entry, one outside the Float32 range, or a
+            # product that overflowed while formed in Float32. Or a complex entry whose parts are
+            # finite but whose modulus is not (both near floatmax): main's Float64 range check.
             _materialize_flux_products!(refined)
             full = _dense_matrix_scan(matrix)
             full.finite || throw(ArgumentError("dense coupled matrix has non-finite entries"))
             refined.matrix_norm = full.inf_norm
-            return _dense_fall_back!(refined, "an entry is outside the Float32 range")
+            return _dense_fall_back!(refined,
+                "an entry, or a flux product formed in Float32, is outside the Float32 range")
         end
     end
-    candidate = _blocked_lu!(narrowed)
+    refined.dense_lu = _dense_lu_kind(size(narrowed, 1))
+    candidate = _blocked_lu!(narrowed; kind=refined.dense_lu)
     if issuccess(candidate) && all(isfinite, candidate.factors)
         refined.factor = candidate
     else
@@ -315,11 +371,11 @@ end
 columns, formed in Float32 (one `cgemm` per part through `_host_gemm!`). `+=`: two interface
 vertices from different FEM domains may share a BEM column.
 """
-function _narrowed_with_flux_products(matrix::Matrix{ComplexF64}, correction)
+function _narrowed_with_flux_products(matrix::Matrix{ComplexF64}, correction::FluxProductCorrection)
     narrowed = ComplexF32.(matrix)
     for part in correction.parts
         product = Matrix{ComplexF32}(undef, length(correction.rows), length(part.columns))
-        _host_gemm!(product, part.coupling32, ComplexF32.(part.schur), one(ComplexF32), zero(ComplexF32))
+        _host_gemm!(product, _coupling32(part), ComplexF32.(part.schur), one(ComplexF32), zero(ComplexF32))
         for (local_column, column) in enumerate(part.columns)
             @views narrowed[correction.rows, column] .+= product[:, local_column]
         end
@@ -332,7 +388,7 @@ function _materialize_flux_products!(factorization::RefinedDenseLU)
     correction = factorization.correction
     isnothing(correction) && return factorization
     for part in correction.parts
-        product = _host_zgemm(part.coupling, part.schur)
+        product = _host_zgemm(_coupling(part), part.schur)
         for (local_column, column) in enumerate(part.columns)
             @views factorization.matrix[correction.rows, column] .+= product[:, local_column]
         end
@@ -343,11 +399,11 @@ end
 
 # `residual -= Σ coupling * (schur * solution[columns, :])` on the correction's rows: the products'
 # share of `A x`, applied without forming them.
-function _subtract_flux_products!(residual, correction, solution)
+function _subtract_flux_products!(residual, correction::Union{Nothing,FluxProductCorrection}, solution)
     isnothing(correction) && return residual
     for part in correction.parts
         projected = part.schur * solution[part.columns, :]
-        mul!(view(residual, correction.rows, :), part.coupling, projected, -one(ComplexF64), one(ComplexF64))
+        mul!(view(residual, correction.rows, :), _coupling(part), projected, -one(ComplexF64), one(ComplexF64))
     end
     return residual
 end
@@ -364,18 +420,55 @@ end
 const DENSE_LU_PANEL = 512
 
 """
-    _blocked_lu!(A) -> LU
+`BLAB_COUPLED_DENSE_LU_PANEL` (default 512): the panel width of `_blocked_lu!`. It sets the
+rounding of the Float32 factor (not the Float64 solution's backward error, which refinement fixes),
+so the default is a constant rather than tuned per machine; see `_blocked_lu!` for its measurement.
+"""
+function _dense_lu_panel()
+    raw = strip(get(ENV, "BLAB_COUPLED_DENSE_LU_PANEL", ""))
+    isempty(raw) && return DENSE_LU_PANEL
+    panel = tryparse(Int, raw)
+    (isnothing(panel) || panel < 1) &&
+        error("Unsupported BLAB_COUPLED_DENSE_LU_PANEL value: $raw. Expected a positive integer.")
+    return panel
+end
+
+"""
+`BLAB_COUPLED_DENSE_LU` (`auto`, `blocked`, `lapack`): the Float32 LU of `RefinedDenseLU`.
+`lapack` is Julia's `lu!`, as before `_blocked_lu!`; with `BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS=0`
+it restores the earlier dense path exactly. `auto` (unset) takes `_blocked_lu!` when an
+Accelerate `cgemm` is selected (`BLAB_COUPLED_HOST_ZGEMM`) and the matrix is wider than one panel;
+`blocked` takes it whenever the matrix is wider than one panel, with Julia's BLAS for the trailing
+updates when Accelerate is absent.
+"""
+function _dense_lu_kind(n::Integer)
+    raw = lowercase(strip(get(ENV, "BLAB_COUPLED_DENSE_LU", "auto")))
+    raw in ("auto", "blocked", "lapack") ||
+        error("Unsupported BLAB_COUPLED_DENSE_LU value: $raw. Expected auto, blocked, or lapack.")
+    (raw == "lapack" || n <= _dense_lu_panel()) && return :lapack
+    raw == "blocked" && return :blocked
+    return _host_gemm_symbol(ComplexF32) == C_NULL ? :lapack : :blocked
+end
+
+"""
+    _blocked_lu!(A; panel=_dense_lu_panel(), kind=_dense_lu_kind(size(A, 1))) -> LU
 
 `lu!(A; check=false)` for a `ComplexF32` matrix, right-looking and blocked so nearly all of its
-work is one large `cgemm` per 512-column panel through `_host_gemm!`; the panels (`getrf`),
-row swaps and `trsm` stay in Julia's LAPACK. Same partial pivoting (each panel pivots over every
-remaining row), different rounding. On an M1 Pro at the 3,116-unknown Multi_region_SAWMOD order
-it takes 0.17 s against `lu!`'s 0.31 s on OpenBLAS. Without an Accelerate `cgemm`
-(`BLAB_COUPLED_HOST_ZGEMM=blas`, other platforms), or at most one panel, it is `lu!`.
+work is one large `cgemm` per panel through `_host_gemm!`; the panels (`getrf`), row swaps and
+`trsm` stay in Julia's LAPACK. Same partial pivoting (each panel pivots over every remaining row),
+different rounding. `kind=:lapack` is `lu!`.
+
+The panel width (`BLAB_COUPLED_DENSE_LU_PANEL`, 512) matters little for speed: on an M1 Pro (8 BLAS
+threads) at the 3,116-unknown Multi_region_SAWMOD order, widths 384 to 1,024 all take 0.12-0.14 s
+against `lu!`'s 0.19 s on OpenBLAS (128: 0.19 s, 256: 0.14 s), with the reconstruction error
+growing slowly with the width (4.2e-5 at 512 against 1.9e-5 for `lu!`, on a random matrix). Wider
+panels move work from `cgemm` into the unblocked `getrf`, narrower ones shrink each `cgemm`; 512
+sits in the flat part between, which machines with other core counts should share. Timings from
+other Apple Silicon machines are welcome.
 """
-function _blocked_lu!(A::Matrix{ComplexF32}; panel::Int=DENSE_LU_PANEL)
+function _blocked_lu!(A::Matrix{ComplexF32}; panel::Int=_dense_lu_panel(), kind::Symbol=_dense_lu_kind(size(A, 1)))
     n = LinearAlgebra.checksquare(A)
-    (n <= panel || _host_gemm_symbol(ComplexF32) == C_NULL) && return lu!(A; check=false)
+    (kind === :lapack || n <= panel) && return lu!(A; check=false)
     pivots = Vector{LinearAlgebra.BlasInt}(undef, n)
     info = 0
     for first_column in 1:panel:n
@@ -482,6 +575,7 @@ function dense_solver_diagnostics(system)
             "dense_refinement_fallback_reason" => factorization.fallback_reason,
             "dense_refinement_backward_error" => isnan(factorization.backward_error) ? nothing : factorization.backward_error,
             "dense_flux_products" => isnothing(factorization.correction) ? "explicit" : "implicit",
+            "dense_lu" => string(factorization.dense_lu),
         )
     end
     kind = factorization isa LinearAlgebra.LU ? "lu_" * lowercase(string(real(eltype(factorization)))) : nothing
@@ -491,6 +585,7 @@ function dense_solver_diagnostics(system)
         "dense_refinement_fallback_reason" => nothing,
         "dense_refinement_backward_error" => nothing,
         "dense_flux_products" => "explicit",
+        "dense_lu" => isnothing(kind) ? "none" : "lapack",
     )
 end
 
@@ -2590,17 +2685,11 @@ function build_condensed_coupled_system(
             interface_block = _split_timed!(() -> ComplexF64.(bem_interface_block), elimination_split, :block_convert)
             if refined_dense && bem_interface_block isa Matrix{ComplexF32} && _implicit_flux_products_enabled(bem_backend)
                 # The products are formed in Float32 inside the dense factorization instead.
-                flux_correction = (
-                    rows=bem_range,
-                    parts=[
-                        (
-                            columns=bem_columns[block.rows],
-                            coupling=block.contiguous ? view(interface_block, :, first(block.dofs):last(block.dofs)) :
-                                     interface_block[:, block.dofs],
-                            coupling32=block.contiguous ? view(bem_interface_block, :, first(block.dofs):last(block.dofs)) :
-                                       bem_interface_block[:, block.dofs],
-                            schur=schur_block,
-                        ) for (block, schur_block) in zip(mass_operator.blocks, presolve.schur_blocks)
+                flux_correction = FluxProductCorrection(
+                    bem_range,
+                    FluxProductPart[
+                        FluxProductPart(bem_columns[block.rows], block, interface_block, bem_interface_block, schur_block)
+                        for (block, schur_block) in zip(mass_operator.blocks, presolve.schur_blocks)
                     ],
                 )
             else

@@ -178,6 +178,7 @@ function coupled_workload_environment(; mumps::Bool, defaults::Symbol=:metal)
         "BLAB_COUPLED_TRANSDUCER_CONDENSATION" => cc._transducer_condensation_mode,
         "BLAB_COUPLED_DENSE_FLOAT64" => cc._dense_float64_mode,
         "BLAB_COUPLED_DENSE_REFINEMENT" => cc._dense_refinement_mode,
+        "BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS" => cc._implicit_flux_products_mode,
         "BLAB_COUPLED_FEM_FLOAT64" => cc._fem_float64_mode,
         "BLAB_COUPLED_INTERFACE_PRESSURE_ELIMINATION" => cc._interface_pressure_elimination_mode,
         "BLAB_COUPLED_INTERFACE_FLUX_ELIMINATION" => cc._interface_flux_elimination_mode,

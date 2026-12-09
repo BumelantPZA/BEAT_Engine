@@ -65,6 +65,8 @@ end
     @test Tuple{typeof(collect), Base.Generator{Base.OneTo{Int},closures.solution_parts}} in runtime
     @test fieldtype(closures.dense_scan_task, :scan_band) === closures.dense_scan_band
     @test Tuple{closures.dense_scan_task} in runtime
+    @test fieldtype(closures.dense_scan_task32, :scan_band) === closures.dense_scan_band32
+    @test Tuple{closures.dense_scan_task32} in runtime
     @test mumps.LIBRARY[] === library_before
     @test mumps.LIVE_SOLVERS == solvers_before
 end
