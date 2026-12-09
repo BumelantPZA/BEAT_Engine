@@ -858,6 +858,7 @@ Normal application use does not require these environment variables.
 | `BLAB_COUPLED_DEMAND_RECONSTRUCTION` | `auto` on Metal and CPU, `off` on CUDA/ROCm | As above. |
 | `BLAB_COUPLED_FEM_SOLVER` | `mumps` on Metal, `umfpack` elsewhere | `umfpack` or `mumps`. |
 | `BLAB_MUMPS_BLAS` | `auto` | LP64 BLAS behind MUMPS: `auto` is Apple Accelerate on Apple Silicon and `OpenBLAS32_jll` elsewhere; `accelerate` or `openblas` asks for one. |
+| `BLAB_MUMPS_NO_PIVOTING` | `1` | MUMPS factorization without threshold pivoting (`CNTL(1)=0`); a factorization that meets a zero pivot is redone with MUMPS's default threshold. `0` restores the pivoted factorization. |
 | `BLAB_MUMPS_THREADS` / `BLAB_MUMPS_SOLVE_THREADS` | `4` / `1` | OpenBLAS threads for the MUMPS factorization and solve phases (Accelerate schedules its own). |
 | `BLAB_SCHUR_BLOCK` | unset | Coupled solves: pins the Schur complement right-hand-side block width, bypassing the thread-count balancing. For measurement only. |
 | `BLAB_BEAT_FUSED_BM` | `1` | Set to `0` to assemble the four operators and combine them on the host for exterior solves. Exterior `host_staged` assembly and the `host` singular mode take the four-operator path. Condensed coupled solves use `BLAB_METAL_COUPLED_BEM_ASSEMBLY`. |

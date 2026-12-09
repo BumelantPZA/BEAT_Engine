@@ -68,6 +68,78 @@ end
 
 include(joinpath(@__DIR__, "coupled_mumps_tests.jl"))
 
+@testset "MUMPS without threshold pivoting" begin
+    mumps = BeatEngineCoupledCondensed.BeatEngineMumps
+    library = mumps.mumps_library()
+    n = 600
+    retained = collect(5:7:n)
+    rows = Int[]; columns = Int[]; values = ComplexF64[]
+    add!(i, j, v) = (push!(rows, i); push!(columns, j); push!(values, v);
+                     i == j || (push!(rows, j); push!(columns, i); push!(values, v)))
+    for i in 1:n
+        add!(i, i, 6.0 + 0.3im * sin(i))
+        i < n && add!(i, i + 1, -1.0 + 0.05im)
+        i + 25 <= n && add!(i, i + 25, -0.7 - 0.02im)
+    end
+    matrix = sparse(rows, columns, values, n, n)
+
+    # BLAB_MUMPS_NO_PIVOTING: the same Schur complement to rounding without threshold pivoting
+    # (MUMPS's own default, CNTL(1) = -1, lets it choose 0.01 for this symmetric matrix).
+    factor_with(pivoting_off) = withenv("BLAB_MUMPS_NO_PIVOTING" => pivoting_off) do
+        solver = mumps.MumpsSchurSolver(library; threads=1)
+        try
+            mumps.mumps_analyse!(solver, matrix, retained)
+            (mumps.mumps_factorize!(solver, matrix; symmetry_tolerance=0.0), mumps._cntl(solver.struc, 1))
+        finally
+            mumps.mumps_release!(solver)
+        end
+    end
+    unpivoted, threshold_off = factor_with("1")
+    pivoted, threshold_default = factor_with("0")
+    @test threshold_off == 0.0 && threshold_default != 0.0
+    @test norm(unpivoted - pivoted) <= 1e-12 * norm(pivoted)
+    @test_throws "BLAB_MUMPS_NO_PIVOTING" withenv(mumps.mumps_no_pivoting, "BLAB_MUMPS_NO_PIVOTING" => "maybe")
+    @test withenv(mumps.mumps_no_pivoting, "BLAB_MUMPS_NO_PIVOTING" => nothing)
+
+    # The retry: eliminated unknowns in pairs with zero diagonals ([0 1; 1 0] blocks), so the first
+    # pivot without pivoting is exactly zero (INFOG(1) = -10). The pivoted retry must still give the
+    # Schur complement, and the next factorization starts without pivoting again.
+    function zero_diagonal_pairs(n)
+        rows = Int[]; columns = Int[]; values = ComplexF64[]
+        add!(i, j, v) = (push!(rows, i); push!(columns, j); push!(values, v);
+                         i == j || (push!(rows, j); push!(columns, i); push!(values, v)))
+        for p in 1:2:(n - 20)
+            add!(p + 1, p, 1.0 + 0.1im)
+            p + 3 <= n - 20 && add!(p + 2, p, 0.2)
+        end
+        for i in (n - 19):n
+            add!(i, i, 4.0 + 0.0im)
+            add!(i, i - 20, 0.3 - 0.1im)
+        end
+        sparse(rows, columns, values, n, n)
+    end
+    pairs = zero_diagonal_pairs(60)
+    kept = collect(41:60)
+    eliminated = collect(1:40)
+    dense = Matrix(pairs)
+    reference = dense[kept, kept] - dense[kept, eliminated] * (dense[eliminated, eliminated] \ dense[eliminated, kept])
+    withenv("BLAB_MUMPS_NO_PIVOTING" => "1") do
+        solver = mumps.MumpsSchurSolver(library; threads=1)
+        try
+            mumps.mumps_analyse!(solver, pairs, kept)
+            for _ in 1:2
+                schur = @test_logs (:warn, r"without pivoting failed \(INFOG\(1\)=-10\)") mumps.mumps_factorize!(
+                    solver, pairs; symmetry_tolerance=0.0)
+                @test norm(schur - reference) <= 1e-12 * norm(reference)
+                @test mumps._cntl(solver.struc, 1) == 0.0
+            end
+            @test solver.factorization_count == 2
+        finally
+            mumps.mumps_release!(solver)
+        end
+    end
+end
+
 @testset "MUMPS precompile state is released and reloads" begin
     mumps = BeatEngineCoupledCondensed.BeatEngineMumps
     library = mumps.mumps_library()
