@@ -140,6 +140,43 @@ include(joinpath(@__DIR__, "coupled_mumps_tests.jl"))
     end
 end
 
+@testset "MUMPS persistent workspace" begin
+    mumps = BeatEngineCoupledCondensed.BeatEngineMumps
+    library = mumps.mumps_library()
+    n = 600
+    retained = collect(5:7:n)
+    rows = Int[]; columns = Int[]; values = ComplexF64[]
+    add!(i, j, v) = (push!(rows, i); push!(columns, j); push!(values, v);
+                     i == j || (push!(rows, j); push!(columns, i); push!(values, v)))
+    for i in 1:n
+        add!(i, i, 6.0 + 0.3im * sin(i))
+        i < n && add!(i, i + 1, -1.0 + 0.05im)
+        i + 25 <= n && add!(i, i + 25, -0.7 - 0.02im)
+    end
+    matrix = sparse(rows, columns, values, n, n)
+    run(workspace) = withenv("BLAB_MUMPS_PERSISTENT_WORKSPACE" => workspace) do
+        solver = mumps.MumpsSchurSolver(library; threads=1)
+        try
+            mumps.mumps_analyse!(solver, matrix, retained)
+            first = mumps.mumps_factorize!(solver, matrix; symmetry_tolerance=0.0)
+            # A refactorization reuses the buffer.
+            second = mumps.mumps_factorize!(solver, 2 .* matrix; symmetry_tolerance=0.0)
+            (first, second, length(solver.workspace), solver.struc.wk_user)
+        finally
+            mumps.mumps_release!(solver)
+        end
+    end
+    first_on, second_on, kept, pointer_on = run("1")
+    first_off, second_off, none, pointer_off = run("0")
+    @test kept > 0 && pointer_on != C_NULL
+    @test none == 0 && pointer_off == C_NULL
+    @test first_on == first_off
+    @test second_on == second_off
+    @test_throws "BLAB_MUMPS_PERSISTENT_WORKSPACE" withenv(mumps.mumps_persistent_workspace,
+        "BLAB_MUMPS_PERSISTENT_WORKSPACE" => "maybe")
+
+end
+
 @testset "MUMPS precompile state is released and reloads" begin
     mumps = BeatEngineCoupledCondensed.BeatEngineMumps
     library = mumps.mumps_library()

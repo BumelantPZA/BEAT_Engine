@@ -416,6 +416,8 @@ mutable struct MumpsSchurSolver
     factored::Bool
     analysis_count::Int
     factorization_count::Int
+    # MUMPS's main workspace (WK_USER), kept across factorizations (`_bind_workspace!`).
+    workspace::Vector{ComplexF64}
 end
 
 function MumpsSchurSolver(library::MumpsLibrary; threads::Int=mumps_threads())
@@ -427,7 +429,7 @@ function MumpsSchurSolver(library::MumpsLibrary; threads::Int=mumps_threads())
     _call!(library, s, -1)
     infog(s, 1) < 0 && error("MUMPS initialization failed: INFOG(1)=$(infog(s, 1)) INFOG(2)=$(infog(s, 2))")
     solver = MumpsSchurSolver(library, s, true, 0, Int[], Int[], Int[], Int[], Int32[], Int32[],
-        ComplexF64[], Int32[], ComplexF64[], threads, false, false, 0, 0)
+        ComplexF64[], Int32[], ComplexF64[], threads, false, false, 0, 0, ComplexF64[])
     _quiet!(s)
     # `BLAB_MUMPS_NO_PIVOTING`: no threshold pivoting (CNTL(1)=0); see `mumps_no_pivoting`.
     mumps_no_pivoting() && _set_cntl!(s, 1, 0.0)
@@ -566,6 +568,40 @@ function mumps_no_pivoting()
 end
 
 """
+`BLAB_MUMPS_PERSISTENT_WORKSPACE` (default on; `0` turns it off): MUMPS's main workspace (the
+factors and the Schur block) is a buffer the solver keeps and passes as `WK_USER`, instead of one
+MUMPS allocates for every factorization and whose pages fault in anew each time. Sized from
+`INFO(8)` and `ICNTL(14)` before each factorization attempt, so the -8/-9 retry grows it.
+Bit-identical. Multi_region_SAWMOD (M1 Pro, September build): 12.6k -> 3.0k page faults and
+0.233 -> 0.218 s per factorization.
+"""
+function mumps_persistent_workspace()
+    raw = lowercase(strip(get(ENV, "BLAB_MUMPS_PERSISTENT_WORKSPACE", "1")))
+    raw in ("1", "on", "true", "yes") && return true
+    raw in ("0", "off", "false", "no") && return false
+    error("Unsupported BLAB_MUMPS_PERSISTENT_WORKSPACE value: $raw. Expected 1/on or 0/off.")
+end
+
+function _bind_workspace!(solver::MumpsSchurSolver)
+    s = solver.struc
+    if !mumps_persistent_workspace()
+        s.wk_user = C_NULL
+        s.lwk_user = Int32(0)
+        return s
+    end
+    # INFO(8): the estimated workspace in entries, or millions of entries when negative.
+    estimate = s.info[8] >= 0 ? Int(s.info[8]) : -Int(s.info[8]) * 1_000_000
+    needed = ceil(Int, estimate * (1 + max(Int(icntl(s, 14)), 0) / 100))
+    # LWK_USER is an Int32; larger sizes are passed negated, in millions.
+    needed >= typemax(Int32) && (needed = cld(needed, 1_000_000) * 1_000_000)
+    length(solver.workspace) < needed && (solver.workspace = Vector{ComplexF64}(undef, needed))
+    s.wk_user = pointer(solver.workspace)
+    s.lwk_user = length(solver.workspace) < typemax(Int32) ? Int32(length(solver.workspace)) :
+                 Int32(-(length(solver.workspace) ÷ 1_000_000))
+    return s
+end
+
+"""
     mumps_factorize!(solver, matrix; symmetry_tolerance) -> Matrix{ComplexF64}
 
 Numeric LDLᵀ of the analysed pattern with `matrix`'s values and return the full Schur complement
@@ -593,6 +629,7 @@ function mumps_factorize!(solver::MumpsSchurSolver, matrix::SparseMatrixCSC; sym
     while true
         # Zeroed before every attempt, so a retry never starts from a failed attempt's partial output.
         fill!(solver.schur_buffer, zero(ComplexF64))
+        _bind_workspace!(solver)
         GC.@preserve solver _call!(solver.library, s, 2)
         status = infog(s, 1)
         # -8/-9: workspace estimate too small; relax it and retry a bounded number of times.
@@ -709,7 +746,10 @@ function mumps_release!(solver::MumpsSchurSolver)
     s = solver.struc
     s.rhs = C_NULL
     s.redrhs = C_NULL
+    s.wk_user = C_NULL
+    s.lwk_user = Int32(0)
     _call!(solver.library, s, -2)
+    solver.workspace = ComplexF64[]
     delete!(LIVE_SOLVERS, solver)
     return nothing
 end

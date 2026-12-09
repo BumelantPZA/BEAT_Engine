@@ -1617,6 +1617,9 @@ function _forward_schur(
     R = Complex{result_type}
     interior_rhs = ComplexF64.(fem_rhs[condensation.interior_vertices, :])
     if hasproperty(condensation, :backend) && condensation.backend == :mumps_seq
+        # Voltage-only excitations leave the FEM right-hand side zero, and so its reduction.
+        all(iszero, fem_rhs) &&
+            return zeros(R, length(condensation.retained_vertices), size(fem_rhs, 2)), interior_rhs
         reduced = mumps_reduce(condensation.mumps_solver, fem_rhs)
         return R.(reduced), interior_rhs
     end
@@ -2996,6 +2999,10 @@ function solve_condensed_coupled_excitations(system, excitations; reconstruct_in
     if elimination_mode == :flux
         # BEM rows gain B_q M_Γ⁻¹ g from substituting q = M_Γ⁻¹ (S P p_B + E y - g).
         flux_rhs_solution = _split_timed!(solve_split, :flux_rhs_mass) do
+            # A zero reduced right-hand side (voltage-only excitations) needs no mass solve.
+            all(iszero, reduced_rhs) ?
+            zeros(ComplexF64, hasproperty(elimination, :mass_operator) ? elimination.mass_operator.count :
+                              size(reduced_rhs, 1), size(reduced_rhs, 2)) :
             hasproperty(elimination, :mass_operator) ?
                 _interface_mass_apply(elimination.mass_operator, reduced_rhs) :
                 elimination.mass_factorization \ ComplexF64.(reduced_rhs)
