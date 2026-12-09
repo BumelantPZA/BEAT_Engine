@@ -42,49 +42,41 @@ function _metal_coupled_flux_gather_kernel!(
     return nothing
 end
 
-function _launch_metal_coupled_pair_kernels!(
-    lhs,
-    rhs_operator,
-    blocks,
-    cache::MetalRegularAssemblyCache,
-    k,
-    pair_offsets,
-    singular_trial_indices,
-    skip_mode,
-    trial_sign_x,
-    trial_sign_y,
-    trial_sign_z,
-    trial_curl_sign_x,
-    trial_curl_sign_y,
-    trial_curl_sign_z,
-)
+function _launch_metal_coupled_pair_kernels!(lhs, rhs_operator, blocks, cache::MetalRegularAssemblyCache, k)
     element_count = length(cache.element_indices)
     element_count == 0 && return nothing
     rule_count = cache.rule_count
     rule_count in (1, 3, 6) || error("Fused Metal assembly expects a 1-, 3-, or 6-point triangle rule; got $(rule_count).")
+    T = typeof(k)
     tables = _metal_fused_gather_tables(cache)
     chunk_size = tables.chunk_size
     pair_stride = Int32(element_count * chunk_size)
-    tile_x, tile_y = _metal_atomic_tile()
     groupsize = _metal_kernel_groupsize()
     p1_count = Int32(cache.p1_dof_count)
     timed = get(ENV, "BLAB_METAL_GATHER_TIMING", "0") == "1"
-    packed = _metal_packed_pair_tables_for(cache)
     timed && Metal.synchronize()
     stamp = time()
     for chunk in 1:tables.chunk_count
         chunk_start = (chunk - 1) * chunk_size + 1
         chunk_count = min(chunk_size, element_count - chunk_start + 1)
-        # One transform per launch and gather, so each pair block is overwritten (no accumulation).
-        Metal.@metal threads=(tile_x, tile_y) groups=(cld(element_count, tile_x), cld(chunk_count, tile_y)) _metal_fused_pair_blocks_kernel!(
-            blocks, packed.points4, packed.normals4, cache.areas, packed.curls4, cache.faces, tables.elements,
-            cache.rule_points, cache.rule_weights,
-            Int32(element_count), Int32(chunk_start), Int32(chunk_count), pair_stride,
-            k, inv(k), Int32(cache.face_count), Val(packed.rule), Val(rule_count),
-            pair_offsets, singular_trial_indices, skip_mode,
-            trial_sign_x, trial_sign_y, trial_sign_z, trial_curl_sign_x, trial_curl_sign_y, trial_curl_sign_z,
-            Val(false),
+        # The direct pass writes every pair block of the chunk; each symmetry image adds its own
+        # pairs to them. The gathers take no transform, so they run once per chunk on the sum
+        # instead of once per transform.
+        _launch_metal_coupled_pair_blocks!(
+            blocks, cache, k, chunk_start, chunk_count, cache.vertex_offsets, cache.incident_elements, Int32(0),
+            one(T), one(T), one(T), one(T), one(T), one(T), Val(false),
         )
+        for (transform, image_cache) in zip(cache.image_transforms, cache.image_singular_caches)
+            _launch_metal_coupled_pair_blocks!(
+                blocks, cache, k, chunk_start, chunk_count, image_cache.pair_offsets, image_cache.trial_indices,
+                Int32(1),
+                T(transform.signs[1]), T(transform.signs[2]), T(transform.signs[3]),
+                T(transform.determinant * transform.signs[1]),
+                T(transform.determinant * transform.signs[2]),
+                T(transform.determinant * transform.signs[3]),
+                Val(true),
+            )
+        end
         stamp = _metal_gather_stage!("fused_pairs", timed, stamp)
         _metal_launch(
             _metal_coupled_flux_gather_kernel!,
@@ -128,6 +120,42 @@ function _launch_metal_coupled_pair_kernels!(
         )
         stamp = _metal_gather_stage!("fused_lhs", timed, stamp)
     end
+    return nothing
+end
+
+# One transform's pair blocks for one chunk: written (`Val(false)`, the direct pass) or added
+# (`Val(true)`, symmetry images). A pair the transform skips keeps what the blocks hold.
+function _launch_metal_coupled_pair_blocks!(
+    blocks,
+    cache::MetalRegularAssemblyCache,
+    k,
+    chunk_start::Int,
+    chunk_count::Int,
+    pair_offsets,
+    singular_trial_indices,
+    skip_mode,
+    trial_sign_x,
+    trial_sign_y,
+    trial_sign_z,
+    trial_curl_sign_x,
+    trial_curl_sign_y,
+    trial_curl_sign_z,
+    accumulate::Val,
+)
+    element_count = length(cache.element_indices)
+    tables = _metal_fused_gather_tables(cache)
+    packed = _metal_packed_pair_tables_for(cache)
+    pair_stride = Int32(element_count * tables.chunk_size)
+    tile_x, tile_y = _metal_atomic_tile()
+    Metal.@metal threads=(tile_x, tile_y) groups=(cld(element_count, tile_x), cld(chunk_count, tile_y)) _metal_fused_pair_blocks_kernel!(
+        blocks, packed.points4, packed.normals4, cache.areas, packed.curls4, cache.faces, tables.elements,
+        cache.rule_points, cache.rule_weights,
+        Int32(element_count), Int32(chunk_start), Int32(chunk_count), pair_stride,
+        k, inv(k), Int32(cache.face_count), Val(packed.rule), Val(cache.rule_count),
+        pair_offsets, singular_trial_indices, skip_mode,
+        trial_sign_x, trial_sign_y, trial_sign_z, trial_curl_sign_x, trial_curl_sign_y, trial_curl_sign_z,
+        accumulate,
+    )
     return nothing
 end
 
@@ -234,7 +262,9 @@ end
 
 Retain A (P1 x P1) and C (P1 x DP0) using the exterior fused pair arithmetic.
 The signed wavenumber, image normals/curls, direct and image Duffy rules, and
-symmetry weights follow the existing exterior path. Images use separate launches.
+symmetry weights follow the existing exterior path. Regular images add into the
+direct pass's pair blocks, so each chunk is gathered once; singular images use
+separate launches.
 Returned device storage belongs to the caller, including on private storage.
 """
 function assemble_coupled_burton_miller_metal(
@@ -260,19 +290,7 @@ function assemble_coupled_burton_miller_metal(
         end
         a = Metal.zeros(Complex{T}, prepared.p1.global_dof_count, prepared.p1.global_dof_count; storage=storage)
         c = Metal.zeros(Complex{T}, prepared.p1.global_dof_count, prepared.dp0.global_dof_count; storage=storage)
-        _launch_metal_coupled_pair_kernels!(
-            a, c, blocks, cache, signed_k, cache.vertex_offsets, cache.incident_elements, Int32(0),
-            one(T), one(T), one(T), one(T), one(T), one(T),
-        )
-        for (transform, image_cache) in zip(cache.image_transforms, cache.image_singular_caches)
-            _launch_metal_coupled_pair_kernels!(
-                a, c, blocks, cache, signed_k, image_cache.pair_offsets, image_cache.trial_indices, Int32(1),
-                T(transform.signs[1]), T(transform.signs[2]), T(transform.signs[3]),
-                T(transform.determinant * transform.signs[1]),
-                T(transform.determinant * transform.signs[2]),
-                T(transform.determinant * transform.signs[3]),
-            )
-        end
+        _launch_metal_coupled_pair_kernels!(a, c, blocks, cache, signed_k)
         # Singular compact blocks carry A and -C too; reuse the P1/DP0 map,
         # with one owner per cell instead of the exterior known-flux row map.
         _launch_metal_coupled_singular_kernels!(a, c, cache, prepared.device_singular_cache, signed_k)

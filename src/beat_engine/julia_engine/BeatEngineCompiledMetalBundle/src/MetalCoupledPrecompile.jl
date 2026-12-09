@@ -423,8 +423,12 @@ function metal_coupled_host_signatures(types)
     shared_matrix = Metal.MtlArray{ComplexF32, 2, Metal.SharedStorage}
     private_vector(T) = Metal.MtlArray{T, 1, Metal.PrivateStorage}
     add(core._launch_metal_coupled_pair_kernels!,
-        (shared_matrix, shared_matrix, private_vector(Float32), regular, Float32,
-         private_vector(Int32), private_vector(Int32), Int32, ntuple(_ -> Float32, 6)...))
+        (shared_matrix, shared_matrix, private_vector(Float32), regular, Float32))
+    for accumulate in (Val{false}, Val{true})
+        add(core._launch_metal_coupled_pair_blocks!,
+            (private_vector(Float32), regular, Float32, Int, Int,
+             private_vector(Int32), private_vector(Int32), Int32, ntuple(_ -> Float32, 6)..., accumulate))
+    end
     add(core._launch_metal_coupled_singular_kernels!, (shared_matrix, shared_matrix, regular, singular, Float32))
     add(core._launch_metal_coupled_singular_kernels!,
         (shared_matrix, shared_matrix, regular, singular, Float32, core.SymmetryTransform))
