@@ -1722,8 +1722,10 @@ end
     blocked = CC._blocked_lu!(copy(dense32))
     @test issuccess(blocked)
     unblocked = lu!(copy(dense32); check=false)
-    @test relative(dense32[blocked.p, :], blocked.L * blocked.U) <=
-          2 * relative(dense32[unblocked.p, :], unblocked.L * unblocked.U)
+    # Backward stable like LAPACK's: the reconstruction error is a small multiple of sqrt(n) eps.
+    # (Its ratio to `lu!`'s error varies with the BLAS thread count, 1.1x to 2.4x.)
+    @test relative(dense32[unblocked.p, :], unblocked.L * unblocked.U) <= 8 * sqrt(n) * eps(Float32)
+    @test relative(dense32[blocked.p, :], blocked.L * blocked.U) <= 8 * sqrt(n) * eps(Float32)
     rhs32 = randn(ComplexF32, n, 2)
     @test relative(lu(ComplexF64.(dense32)) \ ComplexF64.(rhs32), ComplexF64.(blocked \ rhs32)) < 1e-3
     # A zero column is reported as LAPACK does (the first zero pivot), not hidden.
