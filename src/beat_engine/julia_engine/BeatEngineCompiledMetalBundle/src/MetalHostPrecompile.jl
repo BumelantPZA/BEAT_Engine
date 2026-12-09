@@ -74,6 +74,8 @@ function metal_host_signatures()
     field_args = (points, mesh, Vector{ComplexF32}, Vector{ComplexF32}, Float32, field)
     add(exterior_field, (field_args..., Symbol))
     add(core.evaluate_galerkin_field_metal, field_args)
+    add(core.evaluate_galerkin_field_metal_multi,
+        (points, mesh, Vector{Vector{ComplexF32}}, Vector{Vector{ComplexF32}}, Float32, field))
     for (f, args) in ((core.release_metal_regular_assembly_cache!, (regular,)),
                       (core.release_metal_singular_correction_cache!, (singular,)),
                       (core.release_metal_field_evaluation_cache!, (field,)),

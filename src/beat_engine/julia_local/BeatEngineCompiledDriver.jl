@@ -1037,6 +1037,13 @@ function exterior_metal_field_output_batch(outputs, points_by_output::Dict{Strin
     return (; point_sets, indices)
 end
 
+# Several drives (excitations, or radiation sources plus their total) of a Metal Float32 output
+# share one multi-drive field pass, which computes each Green's function once for all of them.
+# Each drive's sum agrees with its single-drive evaluation to Float32 rounding, not bit for bit.
+# The batch is non-nothing only for Metal Float32.
+metal_multi_drive_field(metal_field_batch, drive_count::Integer) =
+    metal_field_batch !== nothing && drive_count > 1
+
 # One dictionary per frequency and excitation. Populate the eligible batch on
 # its first output; weighted outputs and unsupported kernels use their own call.
 function exterior_output_fields!(fields, output_id, points_by_output, mesh, pressure, neumann,
@@ -3734,6 +3741,20 @@ function solve_request_impl(request; event_mode=false)
                     values = zeros(Complex{FloatType}, length(solutions), length(ids), length(points))
                     for (excitation_index, solution) in enumerate(solutions)
                         traces = radiation_traces[excitation_index]
+                        if metal_multi_drive_field(metal_field_batch, size(traces.pressure, 2) + 1)
+                            # Every radiation source and the total share one multi-drive field pass.
+                            fields = BeatEngineCore.evaluate_galerkin_field_metal_multi(points, bem_mesh,
+                                [[traces.pressure[:, index] for index in Base.axes(traces.pressure, 2)];
+                                 [solution.bem_pressure]],
+                                [[traces.normal_derivative[:, index] for index in Base.axes(traces.pressure, 2)];
+                                 [solution.bem_neumann]],
+                                coupled_system.wavenumber, coupled_system.field_cache)
+                            for index in Base.axes(traces.pressure, 2)
+                                values[excitation_index, index, :] = fields[index]
+                            end
+                            values[excitation_index, end, :] = fields[end]
+                            continue
+                        end
                         for index in Base.axes(traces.pressure, 2)
                             values[excitation_index, index, :] = exterior_field(points, bem_mesh,
                                 traces.pressure[:, index], traces.normal_derivative[:, index],
@@ -3765,7 +3786,22 @@ function solve_request_impl(request; event_mode=false)
                     raw_weights = isempty(raw_weight_sweep) ?
                                   get(options, "excitation_weights", Any[]) :
                                   raw_weight_sweep[frequency_index]
-                    if isempty(raw_weights)
+                    if isempty(raw_weights) && metal_multi_drive_field(metal_field_batch, length(solutions))
+                        # One pass evaluates each Green's function once for every excitation.
+                        pressures = BeatEngineCore.evaluate_galerkin_field_metal_multi(points, bem_mesh,
+                            [solution.bem_pressure for solution in solutions],
+                            [solution.bem_neumann for solution in solutions],
+                            coupled_system.wavenumber, coupled_system.field_cache)
+                        push!(
+                            quantities,
+                            quantity_wire(
+                                output,
+                                rows(pressures, FloatType),
+                                "Pa",
+                                ["excitation", "observation"],
+                            ),
+                        )
+                    elseif isempty(raw_weights)
                         pressures = [exterior_output_fields!(fields, String(output["id"]),
                             field_points_by_output, bem_mesh, solution.bem_pressure, solution.bem_neumann,
                             coupled_system.wavenumber, coupled_system.field_cache, bem_backend,

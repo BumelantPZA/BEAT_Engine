@@ -248,15 +248,18 @@ function _metal_fast_field_reduce_kernel!(potentials, partials, point_count::Int
     return nothing
 end
 
-# Drives per kernel pass: each adds two live accumulators per thread.
-const _METAL_FIELD_MAX_DRIVES = 8
+# Drives per kernel pass: each adds two live accumulators per thread. Every pass has this
+# width, so the compiled bundle carries one field kernel specialization for any drive count.
+const _METAL_FIELD_PASS_DRIVES = 4
 
 """
     evaluate_galerkin_field_metal_multi(eval_points, mesh, pressures, neumanns, k, cache)
 
 `[evaluate_galerkin_field_metal(eval_points, mesh, p, q, k, cache) for (p, q) in zip(pressures, neumanns)]`,
-with up to $(_METAL_FIELD_MAX_DRIVES) drives per kernel pass so the Green's function is evaluated
-once per (point, source) for all of them. Float64 uses one call per drive.
+with $(_METAL_FIELD_PASS_DRIVES) drives per kernel pass so the Green's function is evaluated
+once per (point, source) for all of them. Each drive's sum is the single-drive sum to Float32
+rounding (a different fastmath loop body), and does not depend on the other drives or their count.
+Float64 and a single drive use one call per drive.
 """
 function evaluate_galerkin_field_metal_multi(eval_points, mesh::BoundaryMesh{T}, pressures, neumanns, k::T,
                                              cache::MetalFieldEvaluationCache{T}) where {T<:AbstractFloat}
@@ -274,7 +277,7 @@ function evaluate_galerkin_field_metal_multi(eval_points, mesh::BoundaryMesh{T},
     results = Vector{Vector{ComplexF32}}(undef, drive_count)
     first_drive = 1
     while first_drive <= drive_count
-        last_drive = min(drive_count, first_drive + _METAL_FIELD_MAX_DRIVES - 1)
+        last_drive = min(drive_count, first_drive + _METAL_FIELD_PASS_DRIVES - 1)
         results[first_drive:last_drive] = _metal_fast_field_pass(eval_points, pressures[first_drive:last_drive],
                                                                  neumanns[first_drive:last_drive], Float32(k), cache)
         first_drive = last_drive + 1
@@ -511,48 +514,70 @@ end
 
 function _metal_fast_field_pass(eval_points, pressures, neumanns, k::Float32, cache::MetalFieldEvaluationCache)
     nd = length(pressures)
+    1 <= nd <= _METAL_FIELD_PASS_DRIVES || throw(ArgumentError("A field pass takes 1 to $(_METAL_FIELD_PASS_DRIVES) drives."))
+    width = _METAL_FIELD_PASS_DRIVES
     point_count = length(eval_points)
     source_count = cache.source_count
     tables = _metal_fast_field_tables_for(cache)
-    d_eval_points = MtlArray(_metal_eval_point_arrays(eval_points, Float32))
-    d_weights4 = MtlArray{_MetalFloat4}(undef, source_count * nd)
     groupsize = 128
-    for d in 1:nd
-        d_pressure = MtlArray(ComplexF32.(pressures[d]))
-        d_neumann = MtlArray(ComplexF32.(neumanns[d]))
-        _metal_launch(
-            _metal_fast_field_sources_kernel!,
-            source_count,
-            view(d_weights4, (d - 1) * source_count + 1:d * source_count), d_pressure, d_neumann,
-            cache.source_weights, cache.source_faces, cache.source_elements, cache.basis_values, Int32(source_count);
-            groupsize=groupsize,
-        )
-        Metal.synchronize()
-        Metal.unsafe_free!(d_pressure)
-        Metal.unsafe_free!(d_neumann)
-    end
     chunk_count = _metal_field_chunk_count(point_count, source_count)
     chunk_length = cld(source_count, chunk_count)
-    d_partials = MtlArray{ComplexF32}(undef, point_count * chunk_count * nd)
-    d_potentials = MtlArray{ComplexF32}(undef, point_count * nd)
-    _metal_launch(
-        _metal_fast_field_kernel!,
-        point_count * chunk_count,
-        d_partials, d_eval_points, tables.points4, tables.normals4, d_weights4, k,
-        Int32(source_count), Int32(point_count), Int32(chunk_length), Int32(chunk_count), Val(nd);
-        groupsize=groupsize,
-    )
-    _metal_launch(
-        _metal_fast_field_reduce_kernel!,
-        point_count * nd,
-        d_potentials, d_partials, Int32(point_count), Int32(chunk_count), Int32(nd);
-        groupsize=groupsize,
-    )
-    Metal.synchronize()
-    host = Array(d_potentials)
-    Metal.unsafe_free!(d_eval_points)
-    Metal.unsafe_free!(d_weights4)
-    Metal.unsafe_free!(d_partials)
-    Metal.unsafe_free!(d_potentials)
-    return [host[(d - 1) * point_count + 1:d * point_count] for d in 1:nd]
+    uploads = Any[]
+    d_eval_points = d_weights4 = d_partials = d_potentials = nothing
+    synchronized = false
+    try
+        d_eval_points = MtlArray(_metal_eval_point_arrays(eval_points, Float32))
+        d_weights4 = MtlArray{_MetalFloat4}(undef, source_count * width)
+        # Every pass is `width` drives wide, so one kernel specialization serves every drive
+        # count. Unused slots repeat the last drive's weights; their sums are discarded, and
+        # each drive's sum uses only its own accumulators.
+        for d in 1:width
+            if d <= nd
+                d_pressure = MtlArray(ComplexF32.(pressures[d]))
+                d_neumann = MtlArray(ComplexF32.(neumanns[d]))
+                push!(uploads, d_pressure, d_neumann)
+            end
+            _metal_launch(
+                _metal_fast_field_sources_kernel!,
+                source_count,
+                view(d_weights4, (d - 1) * source_count + 1:d * source_count), uploads[end - 1], uploads[end],
+                cache.source_weights, cache.source_faces, cache.source_elements, cache.basis_values, Int32(source_count);
+                groupsize=groupsize,
+            )
+        end
+        d_partials = MtlArray{ComplexF32}(undef, point_count * chunk_count * width)
+        # With one chunk the field kernel's partials are the potentials, laid out drive-major as
+        # below. Reducing them onto +0 would differ from evaluate_galerkin_field_metal for a
+        # negative zero, so the reduction runs only for several chunks, as it does there.
+        d_potentials = chunk_count == 1 ? d_partials : MtlArray{ComplexF32}(undef, point_count * width)
+        _metal_launch(
+            _metal_fast_field_kernel!,
+            point_count * chunk_count,
+            d_partials, d_eval_points, tables.points4, tables.normals4, d_weights4, k,
+            Int32(source_count), Int32(point_count), Int32(chunk_length), Int32(chunk_count), Val(width);
+            groupsize=groupsize,
+        )
+        if chunk_count > 1
+            _metal_launch(
+                _metal_fast_field_reduce_kernel!,
+                point_count * width,
+                d_potentials, d_partials, Int32(point_count), Int32(chunk_count), Int32(width);
+                groupsize=groupsize,
+            )
+        end
+        Metal.synchronize()
+        synchronized = true
+        host = Array(d_potentials)
+        return [host[(d - 1) * point_count + 1:d * point_count] for d in 1:nd]
+    finally
+        # A failed allocation or launch may follow already committed GPU work.
+        synchronized || Metal.synchronize()
+        for buffer in uploads
+            Metal.unsafe_free!(buffer)
+        end
+        d_eval_points === nothing || Metal.unsafe_free!(d_eval_points)
+        d_weights4 === nothing || Metal.unsafe_free!(d_weights4)
+        d_partials === nothing || Metal.unsafe_free!(d_partials)
+        d_potentials === nothing || d_potentials === d_partials || Metal.unsafe_free!(d_potentials)
+    end
 end

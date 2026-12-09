@@ -83,6 +83,13 @@ function observed_metal_signatures()
                 request = Bundle.coupled_workload_request(; bem_backend="metal", radiation=true)
                 request["solver_options"] = merge(Dict{String,Any}(request["solver_options"]),
                     Dict("quadrature_order" => order, "singular_order" => order))
+                # The radiation output (one interface plus the total) takes the multi-drive
+                # field pass; a weighted output keeps the single-drive field kernel.
+                weighted = deepcopy(request["outputs"][1])
+                weighted["id"] = "ui:weighted-pressure"
+                delete!(weighted["options"], "observation_domains")
+                weighted["options"]["excitation_weights"] = [Dict("real" => 1.0, "imag" => 0.0)]
+                push!(request["outputs"], weighted)
                 request = JSON.parse(JSON.json(request))
                 outcome = redirect_stdout(devnull) do
                     Bundle.solve_request(request; event_mode=true)
@@ -120,6 +127,8 @@ end
     core = Bundle.BeatEngineCore
     @test any(signature -> signature[1] === core._metal_fast_field_outputs_kernel!, observed)
     @test any(signature -> signature[1] === core._metal_fast_field_outputs_reduce_kernel!, observed)
+    @test any(signature -> signature[1] === core._metal_fast_field_reduce_kernel!, observed)
+    @test any(signature -> signature[1] === core._metal_field_reduce_partials_kernel!, observed)
     if "--generate" in ARGS
         path = joinpath(dirname(pathof(Bundle)), "MetalKernelSignatures.jl")
         write_metal_signatures(path, observed)

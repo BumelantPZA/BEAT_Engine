@@ -366,6 +366,42 @@ end
                         end
                     end
                 end
+                @testset "multi-drive pass agrees with each single drive; one chunk skips the reduction" begin
+                    for chunks in ("auto", "1", "4"), drive_count in (2, 3, 9)
+                        pressures = [ComplexF32[ComplexF32(sin(0.3i + d), cos(0.7i - d)) for i in eachindex(mesh.vertices)]
+                                     for d in 1:drive_count]
+                        neumanns = [ComplexF32[ComplexF32(0.1sin(1.1i + d), 0.2cos(0.9i - d)) for i in eachindex(mesh.faces)]
+                                    for d in 1:drive_count]
+                        withenv("BLAB_METAL_FIELD_CHUNKS" => chunks) do
+                            for points in point_sets
+                                multi = Engine.evaluate_galerkin_field_metal_multi(points, mesh, pressures, neumanns, k, cache)
+                                @test length(multi) == drive_count
+                                for (values, pressure, neumann) in zip(multi, pressures, neumanns)
+                                    single = Engine.evaluate_galerkin_field_metal(points, mesh, pressure, neumann, k, cache)
+                                    @test all(isfinite, values)
+                                    # The shared Green's function changes Float32 rounding, not the sums.
+                                    @test norm(values - single) <= 1.0f-5 * norm(single)
+                                end
+                                # Fixed-width passes: a drive's sum does not depend on the drive count.
+                                @test bits(multi[1]) == bits(only(Engine.evaluate_galerkin_field_metal_multi(
+                                    points, mesh, pressures[1:2], neumanns[1:2], k, cache)[1:1]))
+                            end
+                        end
+                    end
+                    pressures = fill(ones(ComplexF32, length(mesh.vertices)), 2)
+                    neumanns = fill(ones(ComplexF32, length(mesh.faces)), 2)
+                    for chunks in ("1", "4")
+                        observed = Any[]
+                        observe(job) = push!(observed, job.source.specTypes.parameters[1].instance)
+                        empty!(metal.kernel_instances)
+                        withenv("BLAB_METAL_FIELD_CHUNKS" => chunks) do
+                            Base.ScopedValues.with(metal.GPUCompiler.compile_hook => observe) do
+                                Engine.evaluate_galerkin_field_metal_multi(point_sets[2], mesh, pressures, neumanns, k, cache)
+                            end
+                        end
+                        @test (Engine._metal_fast_field_reduce_kernel! in observed) == (chunks != "1")
+                    end
+                end
                 @testset "allocation failure preserves request-owned points and borrowed pressure" begin
                     pressure = zeros(ComplexF32, length(mesh.vertices))
                     neumann = zeros(ComplexF32, length(mesh.faces))
