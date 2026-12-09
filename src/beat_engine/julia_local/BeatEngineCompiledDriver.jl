@@ -3234,6 +3234,101 @@ function solve_request_impl(request; event_mode=false)
     )
     metal_field_points = nothing
     pipeline_candidate = use_condensed_solver && coupled_cache !== nothing && length(pipeline_frequencies) > 1
+    # BLAB_COUPLED_FEM_LANE (`coupled_fem_lane_plan`): once the sequential frequencies show the tail
+    # after the solve (fields, output) long enough to hide, frequency i+1's build starts as a task
+    # when frequency i's solve returns. Nothing after the solve calls MUMPS, so the build may
+    # refactor the shared solver; the speaker ROM and its rank experiment read the system later
+    # and keep the sequential order.
+    lane_build = nothing
+    lane_plan = nothing
+    lane_build_seconds = Dict{Int,Float64}()
+    # Sequential (build, solve, tail) seconds of the frequencies after the first.
+    lane_samples = NTuple{3,Float64}[]
+    dense_system_rows = 0
+    lane_eligible = use_condensed_solver && !rom_requested &&
+                    isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing))
+    build_frequency = frequency_index -> begin
+        build_started = time_ns()
+        frequency_hz = FloatType(request["frequencies_hz"][frequency_index])
+        println(stderr, "Coupled $(precision_name)/$(bem_backend): assembling $(frequency_hz) Hz")
+        selected_quadrature_order = quadrature_selections === nothing ? quadrature_order :
+                                    quadrature_selections[frequency_index].order
+        selected_coupled_cache = coupled_cache
+        if bem_backend == :rocm && coupled_cache !== nothing && selected_quadrature_order != quadrature_order
+            selected_cache = get!(rocm_quadrature_caches, selected_quadrature_order) do
+                BeatEngineCore.build_rocm_quadrature_cache(bem_mesh, coupled_cache.p1, coupled_cache.dp0,
+                    triangle_rule(FloatType, selected_quadrature_order); singular_order, symmetry_mode)
+            end
+            # FEM, interface, singular and sparse-block buffers are independent
+            # of the regular rule and remain owned by the original cache.
+            selected_coupled_cache = merge(coupled_cache, (
+                rule=selected_cache.rule,
+                device_cache=selected_cache.device_cache,
+                identity_p1_p1=selected_cache.identity[1],
+                identity_p1_dp0=selected_cache.identity[2],
+                device_identity_cache=selected_cache.device_identity_cache,
+                field_cache=selected_cache.field_cache,
+            ))
+        end
+        built_system = if use_condensed_solver
+            build_condensed_coupled_system(
+                fem_mesh,
+                bem_mesh,
+                interface_map,
+                frequency_hz,
+                sound_speed,
+                density;
+                quadrature_order=quadrature_order,
+                regular_quadrature_order=quadrature_selections[frequency_index].order,
+                singular_order=singular_order,
+                cache=coupled_cache,
+                bem_backend=bem_backend,
+                validation_diagnostics=validation_diagnostics,
+                retain_interface_radiation=radiation_requested,
+                symmetry_mode=symmetry_mode,
+                bulk_loss_factor_by_vertex=fem_domains.bulk_loss_factor_by_vertex,
+                wall_impedances=fem_domains.wall_impedances,
+                thermoviscous_walls=fem_domains.thermoviscous_walls,
+                transducers=transducers,
+                transducer_operators=transducer_operators,
+                prescribed_bem_normal_velocity=prescribed_bem_normal_velocity,
+                # ROM exports and the rank experiment read transducer surfaces from the Schur block.
+                allow_transducer_condensation=!rom_requested &&
+                    isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)),
+                bem_operators=sweep_pipeline === nothing ? nothing :
+                              () -> take_sweep_assembly!(sweep_pipeline, frequency_index - sweep_pipeline_start + 1),
+            )
+        else
+            build_coupled_system(
+                fem_mesh,
+                bem_mesh,
+                interface_map,
+                frequency_hz,
+                sound_speed,
+                density;
+                quadrature_order=selected_quadrature_order,
+                singular_order=singular_order,
+                cache=selected_coupled_cache,
+                validation_diagnostics=validation_diagnostics,
+                retain_interface_radiation=radiation_requested,
+                bem_backend=bem_backend,
+                symmetry_mode=symmetry_mode,
+                static_condensation=static_condensation,
+                transducer_condensation=rocm_transducer_condensation,
+                coupled_bem_assembly=coupled_bem_assembly,
+                coupled_bem_image_fusion=coupled_bem_image_fusion,
+                coupled_bem_max_registers=coupled_bem_max_registers,
+                bulk_loss_factor_by_vertex=fem_domains.bulk_loss_factor_by_vertex,
+                wall_impedances=fem_domains.wall_impedances,
+                thermoviscous_walls=fem_domains.thermoviscous_walls,
+                transducers=transducers,
+                transducer_operators=transducer_operators,
+                prescribed_bem_normal_velocity=prescribed_bem_normal_velocity,
+            )
+        end
+        lane_build_seconds[frequency_index] = (time_ns() - build_started) / 1.0e9
+        built_system
+    end
     try
         # CPU exterior fields use BLAB_BEAT_CPU_FIELD_KERNEL (default simd), as exterior-only solves do.
         # Read inside the `try` so an invalid value takes the normal error and cleanup path.
@@ -3251,84 +3346,24 @@ function solve_request_impl(request; event_mode=false)
                 break
             end
             frequency_hz = FloatType(frequency_value)
-            println(stderr, "Coupled $(precision_name)/$(bem_backend): assembling $(frequency_hz) Hz")
-            assembly_started = time_ns()
             selected_quadrature_order = quadrature_selections === nothing ? quadrature_order :
                                         quadrature_selections[frequency_index].order
-            selected_coupled_cache = coupled_cache
-            if bem_backend == :rocm && coupled_cache !== nothing && selected_quadrature_order != quadrature_order
-                selected_cache = get!(rocm_quadrature_caches, selected_quadrature_order) do
-                    BeatEngineCore.build_rocm_quadrature_cache(bem_mesh, coupled_cache.p1, coupled_cache.dp0,
-                        triangle_rule(FloatType, selected_quadrature_order); singular_order, symmetry_mode)
+            assembly_started = time_ns()
+            built_ahead = lane_build !== nothing
+            coupled_system = if built_ahead
+                # Built beside the previous frequency's fields (BLAB_COUPLED_FEM_LANE).
+                built, lane_build = lane_build, nothing
+                try
+                    fetch(built)
+                catch exception
+                    exception isa TaskFailedException || rethrow()
+                    rethrow(exception.task.result)
                 end
-                # FEM, interface, singular and sparse-block buffers are independent
-                # of the regular rule and remain owned by the original cache.
-                selected_coupled_cache = merge(coupled_cache, (
-                    rule=selected_cache.rule,
-                    device_cache=selected_cache.device_cache,
-                    identity_p1_p1=selected_cache.identity[1],
-                    identity_p1_dp0=selected_cache.identity[2],
-                    device_identity_cache=selected_cache.device_identity_cache,
-                    field_cache=selected_cache.field_cache,
-                ))
-            end
-            coupled_system = if use_condensed_solver
-                build_condensed_coupled_system(
-                    fem_mesh,
-                    bem_mesh,
-                    interface_map,
-                    frequency_hz,
-                    sound_speed,
-                    density;
-                    quadrature_order=quadrature_order,
-                    regular_quadrature_order=quadrature_selections[frequency_index].order,
-                    singular_order=singular_order,
-                    cache=coupled_cache,
-                    bem_backend=bem_backend,
-                    validation_diagnostics=validation_diagnostics,
-                    retain_interface_radiation=radiation_requested,
-                    symmetry_mode=symmetry_mode,
-                    bulk_loss_factor_by_vertex=fem_domains.bulk_loss_factor_by_vertex,
-                    wall_impedances=fem_domains.wall_impedances,
-                    thermoviscous_walls=fem_domains.thermoviscous_walls,
-                    transducers=transducers,
-                    transducer_operators=transducer_operators,
-                    prescribed_bem_normal_velocity=prescribed_bem_normal_velocity,
-                    # ROM exports and the rank experiment read transducer surfaces from the Schur block.
-                    allow_transducer_condensation=!rom_requested &&
-                        isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)),
-                    bem_operators=sweep_pipeline === nothing ? nothing :
-                                  () -> take_sweep_assembly!(sweep_pipeline, frequency_index - sweep_pipeline_start + 1),
-                )
             else
-                build_coupled_system(
-                    fem_mesh,
-                    bem_mesh,
-                    interface_map,
-                    frequency_hz,
-                    sound_speed,
-                    density;
-                    quadrature_order=selected_quadrature_order,
-                    singular_order=singular_order,
-                    cache=selected_coupled_cache,
-                    validation_diagnostics=validation_diagnostics,
-                    retain_interface_radiation=radiation_requested,
-                    bem_backend=bem_backend,
-                    symmetry_mode=symmetry_mode,
-                    static_condensation=static_condensation,
-                    transducer_condensation=rocm_transducer_condensation,
-                    coupled_bem_assembly=coupled_bem_assembly,
-                    coupled_bem_image_fusion=coupled_bem_image_fusion,
-                    coupled_bem_max_registers=coupled_bem_max_registers,
-                    bulk_loss_factor_by_vertex=fem_domains.bulk_loss_factor_by_vertex,
-                    wall_impedances=fem_domains.wall_impedances,
-                    thermoviscous_walls=fem_domains.thermoviscous_walls,
-                    transducers=transducers,
-                    transducer_operators=transducer_operators,
-                    prescribed_bem_normal_velocity=prescribed_bem_normal_velocity,
-                )
+                build_frequency(frequency_index)
             end
             assembly_s = (time_ns() - assembly_started) / 1.0e9
+            use_condensed_solver && (dense_system_rows = size(coupled_system.factorization, 1))
             if pipeline_candidate && sweep_pipeline === nothing && frequency_index > 1 &&
                (sweep_pipeline_plan === nothing || sweep_pipeline_plan.reason in (:model, :memory))
                 timings = coupled_system.timings
@@ -3381,6 +3416,11 @@ function solve_request_impl(request; event_mode=false)
                         ) :
                         solve_coupled_excitations(coupled_system, excitations)
             solve_s = (time_ns() - solve_started) / 1.0e9
+            # The solve was this frequency's last use of MUMPS; the next build may start.
+            if lane_plan !== nothing && lane_plan.enabled && frequency_index < length(request["frequencies_hz"]) &&
+               !cancel_requested()
+                lane_build = Threads.@spawn build_frequency(frequency_index + 1)
+            end
             interface_error_sets = [
                 per_interface_errors(
                     solution,
@@ -3925,6 +3965,10 @@ function solve_request_impl(request; event_mode=false)
                     sweep_pipeline_plan === nothing ? nothing : String(sweep_pipeline_plan.reason)
                 diagnostics["coupled_sweep_pipeline_saving_model_s"] =
                     sweep_pipeline_plan === nothing ? nothing : sweep_pipeline_plan.saving_model_s
+                # Whether this frequency was built beside the previous one's fields.
+                diagnostics["coupled_fem_lane"] = built_ahead
+                diagnostics["coupled_fem_lane_reason"] = lane_plan === nothing ? nothing : String(lane_plan.reason)
+                diagnostics["coupled_fem_lane_saving_model_s"] = lane_plan === nothing ? nothing : lane_plan.saving_model_s
             end
             if frequency_index == 1 && continuous_model !== nothing
                 diagnostics["continuous_speaker_rom"] = continuous_model
@@ -3950,8 +3994,39 @@ function solve_request_impl(request; event_mode=false)
             release_coupled_system!(coupled_system)
             coupled_system = nothing
             solved_count = frequency_index
+            if lane_eligible && lane_plan === nothing && frequency_index > 1 &&
+               haskey(lane_build_seconds, frequency_index)
+                # Sequential samples only, the first frequency left out (compilation), medians
+                # against one-off spikes; decided once, from two samples.
+                push!(lane_samples, (
+                    lane_build_seconds[frequency_index],
+                    solve_s,
+                    (time_ns() - solve_started) / 1.0e9 - solve_s,
+                ))
+                if length(lane_samples) >= 2
+                    medians = [median(sample[column] for sample in lane_samples) for column in 1:3]
+                    lane_plan = coupled_fem_lane_plan(
+                        (build_s=medians[1], solve_s=medians[2], tail_s=medians[3]);
+                        remaining_frequencies=length(request["frequencies_hz"]) - frequency_index,
+                        bem_backend=bem_backend,
+                        # One more coupled system: the dense matrix, its LU and the residual copy.
+                        in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
+                        available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
+                        eligible=lane_eligible,
+                    )
+                end
+            end
         end
     finally
+        # A build started ahead is joined (and its system released) before anything it reads goes.
+        if lane_build !== nothing
+            try
+                built = fetch(lane_build)
+                use_condensed_solver ? release_condensed_coupled_system!(built) : release_coupled_system!(built)
+            catch
+            end
+            lane_build = nothing
+        end
         # Before the cache: the producer assembles from the cache's device buffers.
         shutdown_sweep_assembly_pipeline!(sweep_pipeline, release_pipelined_operators)
         if coupled_system !== nothing

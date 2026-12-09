@@ -254,3 +254,80 @@ function coupled_sweep_pipeline_plan(
         sequential_model_s=model.sequential_s,
     )
 end
+
+# BLAB_COUPLED_FEM_LANE: build frequency i+1's coupled system (FEM stage, BEM matrix, dense LU)
+# while frequency i evaluates its fields and emits its result. The build is the same work in the
+# same order, so the outputs are bit-identical; it only starts once frequency i's solve is done,
+# so the shared MUMPS factor slot is free.
+
+const COUPLED_FEM_LANE_ENV = "BLAB_COUPLED_FEM_LANE"
+const COUPLED_FEM_LANE_MIN_SAVING_ENV = "BLAB_COUPLED_FEM_LANE_MIN_SAVING"
+
+"""Smallest modelled saving, as a fraction of a sequential frequency, that turns the FEM lane on."""
+const COUPLED_FEM_LANE_MIN_SAVING_DEFAULT = 0.10
+
+"""
+    coupled_fem_lane_saving_seconds(build_s, solve_s, tail_s) -> (saving_s, sequential_s)
+
+Modelled seconds per frequency that building the next frequency ahead saves, and the sequential
+per-frequency time, from sequential sections: B (`build_s`, the whole coupled build), V
+(`solve_s`) and F (`tail_s`, from the end of the solve to the end of the frequency: fields,
+output and release). A sequential frequency costs `B + V + F`; with the lane B runs beside F, so
+one costs `max(B, F) + V` and the saving is `min(B, F)`, an upper bound (both sides share the
+host and the GPU).
+"""
+function coupled_fem_lane_saving_seconds(build_s::Real, solve_s::Real, tail_s::Real)
+    B, V, F = Float64.((build_s, solve_s, tail_s))
+    return (saving_s=max(min(B, F), 0.0), sequential_s=B + V + F)
+end
+
+"""
+    coupled_fem_lane_plan(timings; remaining_frequencies, bem_backend, in_flight_bytes,
+                          available_bytes, threads, eligible, setting, min_saving)
+
+Whether a coupled sweep should build each remaining frequency while the previous one evaluates
+its fields, and why. `timings` holds medians of `build_s`, `solve_s` and `tail_s` over the
+sequentially solved frequencies after the first. `eligible=false` (a request whose later stages
+read the condensed system again, such as the speaker ROM) wins over every setting. `reason` is
+`:ineligible`, `:single_thread`, `:single_frequency`, `:override` (`BLAB_COUPLED_FEM_LANE=on|off`),
+`:backend` (`auto` uses the lane on Metal only), `:memory` (a second coupled system would not fit
+in half the free working set) or `:model`. The modelled saving is returned either way.
+"""
+function coupled_fem_lane_plan(
+    timings;
+    remaining_frequencies::Integer,
+    bem_backend::Symbol,
+    in_flight_bytes::Integer,
+    available_bytes::Union{Nothing,Integer}=nothing,
+    threads::Integer=Threads.nthreads(),
+    eligible::Bool=true,
+    setting::AbstractString=get(ENV, COUPLED_FEM_LANE_ENV, "auto"),
+    min_saving::Real=_overlap_env_float(COUPLED_FEM_LANE_MIN_SAVING_ENV, COUPLED_FEM_LANE_MIN_SAVING_DEFAULT),
+)
+    model = coupled_fem_lane_saving_seconds(timings.build_s, timings.solve_s, timings.tail_s)
+    setting = lowercase(strip(setting))
+    setting in ("auto", "on", "off") || error(
+        "Unsupported $COUPLED_FEM_LANE_ENV value: $(repr(setting)). Expected auto, on, or off.",
+    )
+    enabled, reason = if !eligible
+        false, :ineligible
+    elseif threads <= 1
+        false, :single_thread
+    elseif remaining_frequencies < 2
+        false, :single_frequency
+    elseif setting != "auto"
+        setting == "on", :override
+    elseif bem_backend != :metal
+        false, :backend
+    elseif available_bytes !== nothing && 0.5 * available_bytes < in_flight_bytes
+        false, :memory
+    else
+        model.saving_s > min_saving * model.sequential_s, :model
+    end
+    return (
+        enabled=enabled,
+        reason=reason,
+        saving_model_s=model.saving_s,
+        sequential_model_s=model.sequential_s,
+    )
+end

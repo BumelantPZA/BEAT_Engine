@@ -1138,6 +1138,45 @@ end
         @test coupled_plan(f2b; setting="on").enabled && coupled_plan(f2b; setting="on").reason == :override
         @test_throws ErrorException coupled_plan(sawmod; setting="sometimes")
     end
+
+    @testset "FEM lane is chosen from the run's own section times" begin
+        # Building i+1 beside i's fields hides min(build, tail) of build + solve + tail.
+        model = coupled_fem_lane_saving_seconds(0.9, 0.06, 0.25)
+        @test model.sequential_s ≈ 0.9 + 0.06 + 0.25
+        @test model.saving_s ≈ 0.25
+        @test coupled_fem_lane_saving_seconds(0.2, 0.06, 0.9).saving_s ≈ 0.2
+        for B in (0.0, 0.3, 1.0), V in (0.0, 0.1), F in (0.0, 0.3, 1.0)
+            saving = coupled_fem_lane_saving_seconds(B, V, F).saving_s
+            @test 0 <= saving <= min(B, F) + 1e-12
+        end
+        lane_plan(timings; kwargs...) = coupled_fem_lane_plan(
+            timings;
+            remaining_frequencies=get(kwargs, :remaining, 39),
+            bem_backend=get(kwargs, :backend, :metal),
+            in_flight_bytes=get(kwargs, :bytes, 400 * 2^20),
+            available_bytes=get(kwargs, :available, 32 * 2^30),
+            threads=get(kwargs, :threads, 8),
+            eligible=get(kwargs, :eligible, true),
+            setting=get(kwargs, :setting, "auto"),
+            min_saving=0.10,
+        )
+        long_tail = (build_s=0.9, solve_s=0.06, tail_s=0.25)
+        # A tail of 0.02 s hides under 2% of the frequency: not worth a second system in memory.
+        short_tail = (build_s=0.9, solve_s=0.06, tail_s=0.02)
+        @test lane_plan(long_tail).enabled && lane_plan(long_tail).reason == :model
+        @test !lane_plan(short_tail).enabled && lane_plan(short_tail).reason == :model
+        @test lane_plan(long_tail; backend=:cpu).reason == :backend
+        @test lane_plan(long_tail; available=600 * 2^20).reason == :memory
+        @test lane_plan(long_tail; threads=1).reason == :single_thread
+        @test !lane_plan(long_tail; threads=1, setting="on").enabled
+        @test lane_plan(long_tail; remaining=1).reason == :single_frequency
+        # Ineligible requests stay sequential even when forced on.
+        @test !lane_plan(long_tail; eligible=false, setting="on").enabled
+        @test lane_plan(long_tail; eligible=false).reason == :ineligible
+        @test !lane_plan(long_tail; setting="off").enabled
+        @test lane_plan(short_tail; setting="on").enabled && lane_plan(short_tail; setting="on").reason == :override
+        @test_throws ErrorException lane_plan(long_tail; setting="sometimes")
+    end
 end
 
 @testset "rigid y0 half-space Green function" begin
