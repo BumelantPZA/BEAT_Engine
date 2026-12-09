@@ -1176,6 +1176,12 @@ end
         @test !lane_plan(long_tail; setting="off").enabled
         @test lane_plan(short_tail; setting="on").enabled && lane_plan(short_tail; setting="on").reason == :override
         @test_throws ErrorException lane_plan(long_tail; setting="sometimes")
+        # Before the first frequency has finished: provisionally on under auto, the guards still hold.
+        @test lane_plan(nothing).enabled && lane_plan(nothing).reason == :provisional
+        @test lane_plan(nothing).saving_model_s === nothing
+        @test lane_plan(nothing; backend=:cpu).reason == :backend
+        @test lane_plan(nothing; available=600 * 2^20).reason == :memory
+        @test !lane_plan(nothing; setting="off").enabled
     end
 end
 

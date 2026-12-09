@@ -3234,15 +3234,17 @@ function solve_request_impl(request; event_mode=false)
     )
     metal_field_points = nothing
     pipeline_candidate = use_condensed_solver && coupled_cache !== nothing && length(pipeline_frequencies) > 1
-    # BLAB_COUPLED_FEM_LANE (`coupled_fem_lane_plan`): once the sequential frequencies show the tail
-    # after the solve (fields, output) long enough to hide, frequency i+1's build starts as a task
-    # when frequency i's solve returns. Nothing after the solve calls MUMPS, so the build may
+    # BLAB_COUPLED_FEM_LANE (`coupled_fem_lane_plan`): frequency i+1's build starts as a task when
+    # frequency i's solve returns. Under `auto` the lane starts provisionally at the first solve and
+    # is re-planned after every frequency from the measured build and tail; it stays on while the
+    # tail is long enough to hide part of the build. Nothing after the solve calls MUMPS, so the build may
     # refactor the shared solver; the speaker ROM and its rank experiment read the system later
     # and keep the sequential order.
     lane_build = nothing
     lane_plan = nothing
     lane_build_seconds = Dict{Int,Float64}()
-    # Sequential (build, solve, tail) seconds of the frequencies after the first.
+    # (build, solve, tail) seconds per finished frequency; the first is kept apart (compilation).
+    lane_first_sample = nothing
     lane_samples = NTuple{3,Float64}[]
     dense_system_rows = 0
     lane_eligible = use_condensed_solver && !rom_requested &&
@@ -3417,6 +3419,16 @@ function solve_request_impl(request; event_mode=false)
                         solve_coupled_excitations(coupled_system, excitations)
             solve_s = (time_ns() - solve_started) / 1.0e9
             # The solve was this frequency's last use of MUMPS; the next build may start.
+            if lane_eligible && lane_plan === nothing && frequency_index == 1
+                lane_plan = coupled_fem_lane_plan(
+                    nothing;
+                    remaining_frequencies=length(request["frequencies_hz"]) - frequency_index,
+                    bem_backend=bem_backend,
+                    in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
+                    available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
+                    eligible=lane_eligible,
+                )
+            end
             if lane_plan !== nothing && lane_plan.enabled && frequency_index < length(request["frequencies_hz"]) &&
                !cancel_requested()
                 lane_build = Threads.@spawn build_frequency(frequency_index + 1)
@@ -3994,17 +4006,19 @@ function solve_request_impl(request; event_mode=false)
             release_coupled_system!(coupled_system)
             coupled_system = nothing
             solved_count = frequency_index
-            if lane_eligible && lane_plan === nothing && frequency_index > 1 &&
-               haskey(lane_build_seconds, frequency_index)
-                # Sequential samples only, the first frequency left out (compilation), medians
-                # against one-off spikes; decided once, from two samples.
-                push!(lane_samples, (
+            if lane_eligible && haskey(lane_build_seconds, frequency_index) &&
+               (lane_plan === nothing || lane_plan.reason in (:provisional, :model))
+                # Re-planned after every frequency: from the first frequency until a later one has
+                # finished (the first carries compilation), then from medians of the later ones.
+                sample = (
                     lane_build_seconds[frequency_index],
                     solve_s,
                     (time_ns() - solve_started) / 1.0e9 - solve_s,
-                ))
-                if length(lane_samples) >= 2
-                    medians = [median(sample[column] for sample in lane_samples) for column in 1:3]
+                )
+                frequency_index == 1 ? (lane_first_sample = sample) : push!(lane_samples, sample)
+                basis = isempty(lane_samples) ? [lane_first_sample] : lane_samples
+                begin
+                    medians = [median(sample[column] for sample in basis) for column in 1:3]
                     lane_plan = coupled_fem_lane_plan(
                         (build_s=medians[1], solve_s=medians[2], tail_s=medians[3]);
                         remaining_frequencies=length(request["frequencies_hz"]) - frequency_index,

@@ -287,10 +287,12 @@ end
 
 Whether a coupled sweep should build each remaining frequency while the previous one evaluates
 its fields, and why. `timings` holds medians of `build_s`, `solve_s` and `tail_s` over the
-sequentially solved frequencies after the first. `eligible=false` (a request whose later stages
+frequencies solved so far, or `nothing` before the first has finished: then `auto` turns the
+lane on as `:provisional` wherever the other checks pass, and the caller re-plans from the first
+measured frequency. `eligible=false` (a request whose later stages
 read the condensed system again, such as the speaker ROM) wins over every setting. `reason` is
 `:ineligible`, `:single_thread`, `:single_frequency`, `:override` (`BLAB_COUPLED_FEM_LANE=on|off`),
-`:backend` (`auto` uses the lane on Metal only), `:memory` (a second coupled system would not fit
+`:backend` (`auto` uses the lane on Metal only), `:provisional`, `:memory` (a second coupled system would not fit
 in half the free working set) or `:model`. The modelled saving is returned either way.
 """
 function coupled_fem_lane_plan(
@@ -304,7 +306,8 @@ function coupled_fem_lane_plan(
     setting::AbstractString=get(ENV, COUPLED_FEM_LANE_ENV, "auto"),
     min_saving::Real=_overlap_env_float(COUPLED_FEM_LANE_MIN_SAVING_ENV, COUPLED_FEM_LANE_MIN_SAVING_DEFAULT),
 )
-    model = coupled_fem_lane_saving_seconds(timings.build_s, timings.solve_s, timings.tail_s)
+    model = timings === nothing ? (saving_s=nothing, sequential_s=nothing) :
+            coupled_fem_lane_saving_seconds(timings.build_s, timings.solve_s, timings.tail_s)
     setting = lowercase(strip(setting))
     setting in ("auto", "on", "off") || error(
         "Unsupported $COUPLED_FEM_LANE_ENV value: $(repr(setting)). Expected auto, on, or off.",
@@ -321,6 +324,8 @@ function coupled_fem_lane_plan(
         false, :backend
     elseif available_bytes !== nothing && 0.5 * available_bytes < in_flight_bytes
         false, :memory
+    elseif timings === nothing
+        true, :provisional
     else
         model.saving_s > min_saving * model.sequential_s, :model
     end
