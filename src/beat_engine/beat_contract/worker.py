@@ -100,6 +100,10 @@ def negotiate_submission(info: dict, request: dict, operation: str) -> dict:
             _require(
                 backend in info.get("exterior_scattering_v1", []), f"exterior scattering v1 is unavailable on {backend}"
             )
+            if request["solver_options"].get("symmetry") == "ground":
+                _require(
+                    backend in info.get("ground_scattering_v1", []), f"wall scattering is unavailable on {backend}"
+                )
         if any(o["quantity"] == "exterior_absorbed_power" for o in request["outputs"]):
             _require(
                 "exterior_absorbed_power" in info.get("optional_output_quantities", []),

@@ -1,5 +1,19 @@
 # Exterior scattering from rigid and porous patches
 
+## Infinite rigid wall
+
+Set `solver_options.symmetry` to `ground` on a CPU or CUDA worker advertising
+`ground_scattering_v1`. The rigid plane is Y=0, with mesh and receivers in
+Y >= 0. Open perimeter edges must lie exactly on Y=0. Omit any rear cap on
+the wall. The physical surface normals point into the air.
+
+Each incident port drives a plane wave and its coherent rigid-wall reflection.
+Scattered pressure is the change relative to that bare-wall background. Total
+pressure restores both waves, including their phase relative to the requested
+origin. Absorbed power integrates the physical Miki surfaces once. To reproduce
+the full-space mirror comparison, run `python scripts/qualify_wall_scattering.py
+--backend cpu` or use `--backend cuda`.
+
 ## Scope and evidence
 
 A stationary, closed, outward-oriented surface in one unbounded air region is sufficient for the first diffuser. Give independent incident plane waves their own excitation columns and return complex scattered pressure at specified receiver coordinates. CPU and CUDA already provide the required Helmholtz operators and receiver kernels. The standalone study exercises them without changing the released worker.

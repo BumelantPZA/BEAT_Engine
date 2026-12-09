@@ -169,9 +169,9 @@ function scattering_contract(request)
             haskey(params, "wall_impedance") && validate(params["wall_impedance"], SCHEMA["\$defs"]["scattering_wall"], "boundary.wall_impedance")
         end
         options = request["solver_options"]
-        get(options, "bem_backend", "cpu") in ("cpu", "cuda") && get(options, "symmetry", "off") == "off" &&
+        get(options, "bem_backend", "cpu") in ("cpu", "cuda") && get(options, "symmetry", "off") in ("off", "ground") &&
             get(options, "burton_miller_assembly", "direct_system") == "direct_system" ||
-            fail("solver_options", "scattering requires direct CPU or CUDA assembly with symmetry off")
+            fail("solver_options", "scattering requires direct CPU or CUDA assembly with off or ground symmetry")
     end
     for output in request["outputs"]
         if output["quantity"] == "exterior_absorbed_power"

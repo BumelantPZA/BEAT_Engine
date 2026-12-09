@@ -1,8 +1,11 @@
 # Outward mesh normal points into air. The Miki admittance is defined for
 # velocity into the material, so the Robin coefficient has the opposite sign.
-function validate_scatterer(mesh)
+function validate_scatterer(mesh, ground=false)
     # Opposed directed edges establish closure and consistent winding. Check
     # the signed volume of each connected shell independently.
+    if ground && any(x -> x[2] < 0, mesh.vertices)
+        error("Wall-mounted scatterers must lie at Y >= 0")
+    end
     owner = Dict{Tuple{Int,Int},Int}()
     for (f,(a,b,c)) in enumerate(mesh.faces), edge in ((a,b),(b,c),(c,a))
         haskey(owner, edge) && error("Scatterer has duplicate or inconsistently oriented edges")
@@ -12,6 +15,7 @@ function validate_scatterer(mesh)
     for first_face in eachindex(mesh.faces)
         visited[first_face] && continue
         origin = SVector{3,Float64}(mesh.face_vertices[first_face][1])
+        ground && (origin = Base.setindex(origin, 0.0, 2))
         stack = [first_face]
         volume6 = 0.0
         while !isempty(stack)
@@ -23,6 +27,10 @@ function validate_scatterer(mesh)
             a,b,c = mesh.faces[f]
             for edge in ((b,a),(c,b),(a,c))
                 neighbor = get(owner, edge, 0)
+                if ground && all(v -> iszero(mesh.vertices[v][2]), edge)
+                    neighbor == 0 || error("An edge on the wall must be an exposed perimeter edge")
+                    continue
+                end
                 neighbor != 0 || error("Exterior scattering requires a closed surface")
                 visited[neighbor] || push!(stack, neighbor)
             end
@@ -31,17 +39,32 @@ function validate_scatterer(mesh)
     end
 end
 
-function scattering_waves(system, port_ids, ::Type{T}) where {T}
+function scattering_waves(system, port_ids, ::Type{T}, ground) where {T}
     return map(port_ids) do id
         port = object_by_id(system["excitation_ports"], id, "excitation port")
         component = object_by_id(system["components"], port["component_id"], "component")
         p = component["parameters"]
         (direction=SVector{3,T}(p["direction"]), origin=SVector{3,T}(p["phase_origin_m"]),
-         amplitude=T(p["amplitude_pa"]))
+         amplitude=T(p["amplitude_pa"]), ground=ground)
     end
 end
 
 incident_pressure(x, wave, signed_k) = wave.amplitude * cis(signed_k * dot(x - wave.origin, wave.direction))
+
+reflect_ground(x) = Base.setindex(x, -x[2], 2)
+
+function background_pressure(x, wave, signed_k)
+    direct = incident_pressure(x, wave, signed_k)
+    return wave.ground ? direct + incident_pressure(reflect_ground(x), wave, signed_k) : direct
+end
+
+function incident_normal_gradient(x, normal, wave, signed_k)
+    flux = dot(normal, wave.direction) * incident_pressure(x, wave, signed_k)
+    if wave.ground
+        flux += dot(normal, reflect_ground(wave.direction)) * incident_pressure(reflect_ground(x), wave, signed_k)
+    end
+    return im * signed_k * flux
+end
 
 function scattering_loads(mesh, waves, treatments, frequency::T, c, rho, omega, k) where {T}
     admittances = Dict(tag => miki_rigid_backed_surface_admittance(
@@ -51,14 +74,13 @@ function scattering_loads(mesh, waves, treatments, frequency::T, c, rho, omega, 
     weights = Complex{T}[get(beta, tag, zero(Complex{T})) for tag in mesh.physical_tags]
     signed_k = outgoing_wavenumber(k)
     loads = map(waves) do wave
-        p = [incident_pressure(x, wave, signed_k) for x in mesh.vertices]
+        p = [background_pressure(x, wave, signed_k) for x in mesh.vertices]
         map(eachindex(mesh.faces)) do f
             a,b,d = mesh.faces[f]
             # DP0 projection of incident flux with the degree-two triangle rule.
             vertices = mesh.face_vertices[f]
             centre_sum = sum(vertices)
-            mean_pressure = sum(incident_pressure((3v + centre_sum)/T(6), wave, signed_k) for v in vertices)/T(3)
-            q = im * signed_k * dot(mesh.normals[f], wave.direction) * mean_pressure
+            q = sum(incident_normal_gradient((3v + centre_sum)/T(6), mesh.normals[f], wave, signed_k) for v in vertices)/T(3)
             weights[f] * (p[a] + p[b] + p[d]) - q
         end
     end
@@ -67,7 +89,7 @@ end
 
 function exterior_absorbed_power(mesh, scattered, wave, signed_k, admittances)
     isempty(admittances) && return 0.0
-    total = [p + incident_pressure(x, wave, signed_k) for (p,x) in zip(scattered, mesh.vertices)]
+    total = [p + background_pressure(x, wave, signed_k) for (p,x) in zip(scattered, mesh.vertices)]
     watts = 0.0
     for (face, (a,b,c)) in enumerate(mesh.faces)
         y = get(admittances, mesh.physical_tags[face], nothing)

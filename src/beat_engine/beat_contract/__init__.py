@@ -178,10 +178,10 @@ def _scattering_outputs(request: dict) -> None:
     options = request["solver_options"]
     if active and (
         options.get("bem_backend", "cpu") not in ("cpu", "cuda")
-        or options.get("symmetry", "off") != "off"
+        or options.get("symmetry", "off") not in ("off", "ground")
         or options.get("burton_miller_assembly", "direct_system") != "direct_system"
     ):
-        _fail("solver_options", "scattering requires direct CPU or CUDA assembly with symmetry off")
+        _fail("solver_options", "scattering requires direct CPU or CUDA assembly with off or ground symmetry")
     for output in request["outputs"]:
         if output["quantity"] == "exterior_absorbed_power":
             if not active or output["target_ids"] or output["options"]:

@@ -493,7 +493,6 @@ function assemble_burton_miller_neumann_system_cuda(
             rhs_re = view(rhs_lanes, 1, :, :)
             rhs_im = view(rhs_lanes, 2, :, :)
         elseif robin !== nothing
-            symmetry_mode === :off || error("Robin assembly requires the full surface")
             rhs_re = CUDA.zeros(T, p1_count, size(robin.loads, 2))
             rhs_im = similar(rhs_re)
             fill!(rhs_im, zero(T))
@@ -514,7 +513,7 @@ function assemble_burton_miller_neumann_system_cuda(
         for transform in symmetry_image_transforms(symmetry_mode)
             _cuda_timed_stage!(timing, "direct_system_regular_image") do
                 _launch_cuda_bm_regular_transform!(
-                    matrix_re, matrix_im, rhs_re, rhs_im, q_neumann, device_cache, k, transform;
+                    matrix_re, matrix_im, scatter, rhs_im, q_neumann, device_cache, k, transform;
                     skip_adjacent=false,
                 )
             end
@@ -526,14 +525,14 @@ function assemble_burton_miller_neumann_system_cuda(
             timing=timing, block_cache=block_cache,
         )
         image_singular_pairs = add_cuda_bm_image_corrections!(
-            matrix_re, matrix_im, rhs_re, rhs_im, q_neumann,
+            matrix_re, matrix_im, scatter, rhs_im, q_neumann,
             mesh, k, rule, device_image_singular_cache, device_cache;
             timing=timing, block_cache=block_cache,
         )
         near_pair_count = 0
         if near_correction_cache !== nothing && near_correction_cache.pair_count > 0
             near_pair_count += add_cuda_bm_image_corrections!(
-                matrix_re, matrix_im, rhs_re, rhs_im, q_neumann,
+                matrix_re, matrix_im, scatter, rhs_im, q_neumann,
                 mesh, k, rule, device_near_correction_cache, device_cache;
                 timing=timing, block_cache=block_cache,
                 timing_prefix="direct_system_near",
@@ -541,7 +540,7 @@ function assemble_burton_miller_neumann_system_cuda(
         end
         if image_near_correction_cache !== nothing && image_near_correction_cache.pair_count > 0
             near_pair_count += add_cuda_bm_image_corrections!(
-                matrix_re, matrix_im, rhs_re, rhs_im, q_neumann,
+                matrix_re, matrix_im, scatter, rhs_im, q_neumann,
                 mesh, k, rule, device_image_near_correction_cache, device_cache;
                 timing=timing, block_cache=block_cache,
                 timing_prefix="direct_system_ground_near",
@@ -576,7 +575,7 @@ function assemble_burton_miller_neumann_system_cuda(
                 CUDA.@cuda threads=threads blocks=blocks _cuda_bm_scale_rows_kernel!(
                     matrix_re, matrix_im, rhs_re, rhs_im, row_weights, p1_count,
                 )
-                if assemble_operator
+                if assemble_operator || robin !== nothing
                     blocks = cld(length(rhs_re), threads)
                     CUDA.@cuda threads=threads blocks=blocks _cuda_bm_scale_rhs_kernel!(
                         rhs_re, rhs_im, row_weights, p1_count,
