@@ -67,6 +67,16 @@ end
     @test Tuple{closures.dense_scan_task} in runtime
     @test fieldtype(closures.dense_scan_task32, :scan_band) === closures.dense_scan_band32
     @test Tuple{closures.dense_scan_task32} in runtime
+    # The FEM lane's per-build callbacks and the sweep producer (both quadrature modes, both gates).
+    driver = bundle.metal_coupled_driver_closure_types()
+    @test all(closure -> closure !== nothing, (driver.bem_operators, driver.fem_stage_done, driver.dense_gate, driver.release))
+    @test length(driver.producers) == 4
+    @test all(producer -> all(closure -> closure !== nothing, values(producer)), driver.producers)
+    @test fieldtype(driver.producers[2].step, :producer_gate) === Base.Event
+    @test any(((f, args),) -> f === Core.kwcall && args[2] === typeof(cc.build_condensed_coupled_system) &&
+              fieldtype(args[1], :bem_operators) === driver.bem_operators, host)
+    wrapper = bundle.metal_channel_task_wrapper_type()
+    @test all(producer -> Tuple{wrapper{producer.task, Channel{Tuple{Int,Any}}}} in runtime, driver.producers)
     @test mumps.LIBRARY[] === library_before
     @test mumps.LIVE_SOLVERS == solvers_before
 end

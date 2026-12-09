@@ -157,6 +157,7 @@ function metal_coupled_types(; radiation_replay::Bool=false)
         interface_elimination_split=Dict{Symbol, Float64},
         coupled_factorization_s=Float64,
         replay_factorization_s=Float64,
+        dense_gate_wait_s=Float64,
     ))
     system = _metal_namedtuple_type((;
         fem_mesh=coupled.VolumeMesh{Float32},
@@ -326,21 +327,27 @@ function metal_coupled_host_signatures(types)
             push!(signatures, (Core.kwcall, (kwtype, typeof(f), args...)))
         end
     end
-    # 797.0 / 443.6 ms: exact driver keyword order and concrete Metal caches.
-    add(cc.build_condensed_coupled_system,
-        (coupled.VolumeMesh{Float32}, core.BoundaryMesh{Float32},
-         coupled.ConformingInterfaceMap, Float32, Float32, Float32);
-        quadrature_order=Int, regular_quadrature_order=Int, singular_order=Int,
-        cache=types.cache, bem_backend=Symbol, validation_diagnostics=Bool, retain_interface_radiation=Bool,
-        symmetry_mode=Symbol, bulk_loss_factor_by_vertex=Vector{Float32},
-        wall_impedances=Vector{NamedTuple}, thermoviscous_walls=Vector{NamedTuple},
-        transducers=Vector{coupled.ElectrodynamicTransducer{Float32}},
-        transducer_operators=types.transducer_operators,
-        prescribed_bem_normal_velocity=SparseMatrixCSC{Float32,Int},
-        allow_transducer_condensation=Bool, bem_operators=Nothing)
-    # `bem_operators=Nothing` is every frequency the coupled sweep pipeline has not
-    # started on (at least the first two of a sweep). Pipelined frequencies pass the
-    # driver's producer closure and compile that call on the first one; not covered.
+    # 797.0 / 443.6 ms: exact driver keyword order and concrete Metal caches. Every build gets
+    # the driver's three per-build callbacks; `bem_operators` is `Nothing` only when the sweep
+    # cannot pipeline (one frequency, no cache).
+    driver = metal_coupled_driver_closure_types()
+    if driver.fem_stage_done !== nothing && driver.dense_gate !== nothing
+        for bem_operators in (Nothing, driver.bem_operators)
+            bem_operators === nothing && continue
+            add(cc.build_condensed_coupled_system,
+                (coupled.VolumeMesh{Float32}, core.BoundaryMesh{Float32},
+                 coupled.ConformingInterfaceMap, Float32, Float32, Float32);
+                quadrature_order=Int, regular_quadrature_order=Int, singular_order=Int,
+                cache=types.cache, bem_backend=Symbol, validation_diagnostics=Bool, retain_interface_radiation=Bool,
+                symmetry_mode=Symbol, bulk_loss_factor_by_vertex=Vector{Float32},
+                wall_impedances=Vector{NamedTuple}, thermoviscous_walls=Vector{NamedTuple},
+                transducers=Vector{coupled.ElectrodynamicTransducer{Float32}},
+                transducer_operators=types.transducer_operators,
+                prescribed_bem_normal_velocity=SparseMatrixCSC{Float32,Int},
+                allow_transducer_condensation=Bool, bem_operators=bem_operators,
+                fem_stage_done=driver.fem_stage_done, dense_gate=driver.dense_gate)
+        end
+    end
     add(cc.solve_condensed_coupled_excitations, (types.system, Vector{NamedTuple});
         reconstruct_interior=Bool)
     add(cc._fem_system_float64,
@@ -523,8 +530,68 @@ function metal_coupled_closure_types(types=metal_coupled_types())
         dense_scan_band32, dense_scan_task32)
 end
 
+# The regular quadrature selections the driver captures, one element type per mode: `fixed`
+# and `wavelength` (`wavelength_quadrature_order` merged with its mode, as the driver builds it).
+function metal_coupled_quadrature_selection_types()
+    fixed = NamedTuple{(:order, :base_order, :mode, :mesh_stat, :area, :length, :kh, :q1_max, :q2_max),
+        Tuple{Int, Int, String, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing}}
+    # A pure host function of the face areas; nothing is assembled.
+    wavelength = typeof(merge(
+        wavelength_quadrature_order(Float32[1.0f-4], 1000.0f0, 343.0f0, 4;
+            mesh_stat="p90", q1_max=0.0, q2_max=2.0),
+        (mode="wavelength",)))
+    return (fixed, wavelength)
+end
+
+# Closures of the coupled sweep in BeatEngineCompiledDriver.jl: the FEM lane's per-build callbacks
+# (`bem_operators`, `fem_stage_done`, `dense_gate`) and the sweep pipeline's producer task, one
+# per quadrature mode and producer gate (`Nothing`, or the FEM stage event of a build ahead).
+# Host types only. Unresolved entries are `nothing` (see metal_captured_closure_type).
+function metal_coupled_driver_closure_types()
+    driver = @__MODULE__
+    find(mod, captures) = metal_captured_closure_type(mod, captures)
+    claim = find(driver, (; bem_source_claimed=Base.RefValue{Int}, bem_source_lock=ReentrantLock,
+        sweep_pipeline_start=Core.Box, sweep_pipeline=Core.Box))
+    bem_operators = claim === nothing ? nothing :
+        find(driver, (; frequency_index=Int, claim_bem_operators=claim))
+    stage_done = find(driver, (; lane_fem_split_safe=Vector{Bool}, lane_fem_done=Vector{Base.Event},
+        lane_split_requested=Bool))
+    fem_stage_done = stage_done === nothing ? nothing :
+        find(driver, (; frequency_index=Int, lane_fem_stage_done=stage_done))
+    gate = find(driver, (; lane_aborted=Threads.Atomic{Bool}, lane_solve_done=Vector{Base.Event}))
+    dense_gate = gate === nothing ? nothing :
+        find(driver, (; frequency_index=Int, gated=Bool, lane_dense_gate=gate))
+    release = find(driver, (; bem_backend=Symbol))
+    producers = NamedTuple[]
+    for selection in metal_coupled_quadrature_selection_types()
+        produce = find(driver, (; pipeline_frequencies=Vector{Any}, coupled_cache=Core.Box,
+            quadrature_selections=Vector{selection}, singular_order=Int, sound_speed=Float32,
+            bem_mesh=Core.Box, FloatType=Type{Float32}))
+        for producer_gate in (Nothing, Base.Event)
+            step = produce === nothing ? nothing :
+                find(driver, (; producer_gate, produce_operators=produce, sweep_pipeline_start=Core.Box))
+            task = step === nothing || release === nothing ? nothing :
+                find(BeatEngineCore, (; produce=step, release, stop=Threads.Atomic{Bool}, steps=Int))
+            push!(producers, (; produce, step, task))
+        end
+    end
+    return (; bem_operators, fem_stage_done, dense_gate, release, producers)
+end
+
 function metal_coupled_runtime_signatures()
     signatures = Type[Tuple{typeof(getproperty), BeatEngineCore.MetalGatherTables, Symbol}]
+    # The sweep pipeline's producer: its start and the task Channel spawns, which compiles the
+    # whole operator assembly under the task (0.7-1.3 s on the first pipelined frequency).
+    driver = metal_coupled_driver_closure_types()
+    wrapper = metal_channel_task_wrapper_type()
+    for producer in driver.producers
+        producer.task === nothing && continue
+        push!(signatures,
+            Tuple{typeof(BeatEngineCore.start_sweep_assembly_pipeline), producer.step, Int, Int, driver.release},
+            Tuple{wrapper{producer.task, Channel{Tuple{Int,Any}}}})
+    end
+    # The FEM lane's and the pipeline plan's section samples.
+    push!(signatures, Tuple{typeof(Base.vect), NTuple{4,Float64}}, Tuple{typeof(collect), NTuple{5,Float64}})
     for types in metal_coupled_type_variants()
         append!(signatures, metal_coupled_runtime_signatures(types))
     end
