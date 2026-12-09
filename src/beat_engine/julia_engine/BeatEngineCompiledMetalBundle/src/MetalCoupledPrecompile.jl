@@ -415,15 +415,9 @@ function metal_coupled_host_signatures(types)
         (shared_matrix, shared_matrix, regular, singular, Float32, core.SymmetryTransform))
     add(core._metal_packed_pair_tables_for, (regular,))
     add(core._metal_fused_singular_tables_for, (regular, singular))
-    # Final scaling of the combined blocks: `c .*= -one(T)` without symmetry, and the
-    # symmetry row weights (`a .*= weights`, `c .= .-c .* weights`).
-    weights = Metal.MtlArray{ComplexF32, 2, Metal.PrivateStorage}
-    style = Metal.MtlArrayStyle{2, Metal.SharedStorage}
-    product(operands...) = Base.Broadcast.Broadcasted{style, Nothing, typeof(*), Tuple{operands...}}
-    for broadcast in (product(shared_matrix, Float32), product(shared_matrix, weights),
-                      product(Base.Broadcast.Broadcasted{style, Nothing, typeof(-), Tuple{shared_matrix}}, weights))
-        add(Base.Broadcast.materialize!, (style, shared_matrix, broadcast))
-    end
+    # Final scaling of the combined blocks: -C without symmetry, and the symmetry row weights.
+    add(core._metal_scale!, (shared_matrix, Float32))
+    add(core._metal_scale_rows!, (shared_matrix, private_vector(ComplexF32)))
 
     for (f, tt, args, size) in metal_coupled_launch_types()
         if metal_launch_uses_helper(size)

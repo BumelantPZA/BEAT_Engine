@@ -243,9 +243,12 @@ function _metal_scale_kernel!(matrix, factor, total::Int)
     return nothing
 end
 
-# matrix .*= factor
+# matrix .*= factor. A real factor stays real, as in the broadcast: `z * -1f0` negates both
+# parts, while a complex multiply by `-1 + 0im` gives a differently signed zero.
 function _metal_scale!(matrix, factor)
-    _metal_launch(_metal_scale_kernel!, length(matrix), matrix, convert(eltype(matrix), factor), length(matrix))
+    T = eltype(matrix)
+    scalar = factor isa Real ? convert(real(T), factor) : convert(T, factor)
+    _metal_launch(_metal_scale_kernel!, length(matrix), matrix, scalar, length(matrix))
     return matrix
 end
 
@@ -256,4 +259,3 @@ function _metal_add!(target, source)
     _metal_launch(_metal_add_kernel!, length(target), target, source, length(target))
     return target
 end
-

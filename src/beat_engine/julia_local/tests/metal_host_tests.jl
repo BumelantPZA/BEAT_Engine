@@ -35,7 +35,8 @@ include(joinpath(@__DIR__, "compiled_metal_worker_tests.jl"))
         core._metal_singular_pair_gather_kernel!,
         core._metal_fused_pair_blocks_kernel!, core._metal_coupled_flux_gather_kernel!,
         core._metal_fused_lhs_gather_kernel!, core._metal_fused_singular_packed_kernel!,
-        core._metal_singular_entry_gather_kernel!))
+        core._metal_singular_entry_gather_kernel!,
+        core._metal_scale_rows_kernel!, core._metal_scale_kernel!, core._metal_add_kernel!))
     coupled_rules = Set(f for (f, rule) in rules if :coupled in rule.paths)
     # Every coupled kernel in the shared launch table has generated device signatures.
     @test Set(f for (f, _, _, _) in launches) == coupled_rules

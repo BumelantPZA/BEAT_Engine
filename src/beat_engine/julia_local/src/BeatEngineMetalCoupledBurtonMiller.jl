@@ -283,7 +283,7 @@ function assemble_coupled_burton_miller_metal(
         # already include the orbit weights. Convert the retained -C to C here.
         # Flat-index kernels, not 2-D broadcasts: those compile once per mesh size.
         if prepared.symmetry_mode == :off
-            _metal_scale!(c, -one(Complex{T}))
+            _metal_scale!(c, -one(T))
         else
             host_weights = Complex{T}.(p1_symmetry_orbit_weights(mesh, prepared.symmetry_mode))
             weights = MtlArray(host_weights)

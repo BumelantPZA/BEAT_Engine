@@ -97,6 +97,9 @@ function metal_host_signatures()
         add(Metal.zeros, (Type{ComplexF32}, ntuple(_ -> Int, N)...))
     end
     add(Metal.zeros, (Type{ComplexF32}, Int, Int); storage=Type{Metal.SharedStorage})
+    # Symmetry row weights and host corrections, size-independent elementwise kernels.
+    add(core._metal_scale_rows!, (shared(ComplexF32, 2), private(ComplexF32, 1)))
+    add(core._metal_add!, (shared(ComplexF32, 2), private(ComplexF32, 2)))
 
     # Reuse the recorded device signatures for host launches of the fused and
     # field kernels. Device arrays erase storage mode; restore the exact mode

@@ -36,6 +36,10 @@ function metal_launch_rules()
         core._metal_fused_rhs_reduce_kernel! => rule((1,), :exterior),
         core._metal_singular_rhs_gather_kernel! => rule((1,), :exterior),
         core._metal_sparse_scatter_kernel! => rule((1,), :exterior),
+        # Size-independent elementwise updates (symmetry row weights, -C, host corrections).
+        core._metal_scale_rows_kernel! => rule((1,), :exterior, :coupled),
+        core._metal_scale_kernel! => rule((1,), :coupled),
+        core._metal_add_kernel! => rule((1,), :exterior, :coupled),
         # Exterior field evaluation.
         core._metal_weighted_field_sources_kernel! => rule((), :exterior),
         core._metal_field_eval_entries_kernel! => rule((), :exterior),
