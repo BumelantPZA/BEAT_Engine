@@ -3453,30 +3453,39 @@ function solve_request_impl(request; event_mode=false)
                     lane_build = spawn_lane_build(frequency_index + 1)
                 end
             end
-            if pipeline_candidate && sweep_pipeline === nothing && frequency_index > 1 &&
-               (sweep_pipeline_plan === nothing || sweep_pipeline_plan.reason in (:model, :memory))
+            # Under the FEM lane the producer starts after the first frequency: the lane leaves the BEM
+            # stage as the part it cannot hide (`coupled_sweep_pipeline_plan`, `fem_lane`).
+            pipeline_lane = lane_plan !== nothing && lane_plan.enabled
+            if pipeline_candidate && sweep_pipeline === nothing && (frequency_index > 1 || pipeline_lane) &&
+               (sweep_pipeline_plan === nothing || sweep_pipeline_plan.reason in (:model, :memory, :fem_lane))
                 timings = coupled_system.timings
                 # C is only the combination the producer takes over; R, the rest of the BEM matrix
                 # stage (motion and prescribed-source products, an interface-radiation replay LU),
                 # stays on the host but runs before the FEM task is collected. The first frequency
                 # is left out (one-off compilation and cache costs), and medians keep a one-off
                 # spike -- the first frequency at a new quadrature order -- from deciding.
-                push!(sweep_pipeline_samples, (
+                section_sample = (
                     timings.bem_operator_s,
                     timings.bem_combine_s,
                     timings.fem_task_s,
                     timings.block_assembly_s + timings.coupled_factorization_s,
                     timings.bem_matrix_s - timings.bem_combine_s,
-                ))
-                medians = [median(sample[column] for sample in sweep_pipeline_samples) for column in 1:5]
-                sweep_pipeline_plan = length(sweep_pipeline_samples) < 2 ? nothing : coupled_sweep_pipeline_plan(
-                    (bem_operator_s=medians[1], bem_combine_s=medians[2], fem_task_s=medians[3], host_rest_s=medians[4],
-                     retained_s=medians[5]);
-                    remaining_frequencies=length(pipeline_frequencies) - frequency_index,
-                    bem_backend=bem_backend,
-                    in_flight_bytes=pipeline_in_flight_bytes,
-                    available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
                 )
+                frequency_index > 1 && push!(sweep_pipeline_samples, section_sample)
+                # Under the lane the plan may be made at the first frequency; its model numbers are
+                # then that frequency's own (diagnostics only, the lane decides).
+                medians = isempty(sweep_pipeline_samples) ? collect(section_sample) :
+                          [median(sample[column] for sample in sweep_pipeline_samples) for column in 1:5]
+                sweep_pipeline_plan = length(sweep_pipeline_samples) < 2 && !pipeline_lane ? nothing :
+                    coupled_sweep_pipeline_plan(
+                        (bem_operator_s=medians[1], bem_combine_s=medians[2], fem_task_s=medians[3],
+                         host_rest_s=medians[4], retained_s=medians[5]);
+                        remaining_frequencies=length(pipeline_frequencies) - frequency_index,
+                        bem_backend=bem_backend,
+                        in_flight_bytes=pipeline_in_flight_bytes,
+                        available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
+                        fem_lane=pipeline_lane,
+                    )
                 if sweep_pipeline_plan !== nothing && sweep_pipeline_plan.enabled
                     lock(bem_source_lock) do
                         # A build ahead (FEM lane) that already chose to assemble its own operators keeps

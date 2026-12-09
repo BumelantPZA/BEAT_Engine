@@ -214,6 +214,7 @@ one frequency ahead, and why. `timings` holds mean `bem_operator_s`,
 driver passes medians over the sequentially solved frequencies after the first. `reason` is `:single_thread`, `:single_frequency`, `:override`
 (`BLAB_COUPLED_SWEEP_PIPELINE=on|off`), `:backend` (`auto` pipelines Metal only),
 `:memory` (two more operator sets would not fit in half the free working set),
+`:fem_lane` (`fem_lane=true`: the FEM lane runs, so `auto` pipelines without consulting the model)
 or `:model`. The modelled saving is returned either way, for diagnostics.
 """
 function coupled_sweep_pipeline_plan(
@@ -225,6 +226,7 @@ function coupled_sweep_pipeline_plan(
     threads::Integer=Threads.nthreads(),
     setting::AbstractString=get(ENV, COUPLED_SWEEP_PIPELINE_ENV, "auto"),
     min_saving::Real=_overlap_env_float(COUPLED_SWEEP_PIPELINE_MIN_SAVING_ENV, COUPLED_SWEEP_PIPELINE_MIN_SAVING_DEFAULT),
+    fem_lane::Bool=false,
 )
     model = coupled_sweep_pipeline_saving_seconds(
         timings.bem_operator_s, timings.bem_combine_s, timings.fem_task_s, timings.host_rest_s,
@@ -244,6 +246,11 @@ function coupled_sweep_pipeline_plan(
         false, :backend
     elseif available_bytes !== nothing && 0.5 * available_bytes < 2 * in_flight_bytes
         false, :memory
+    elseif fem_lane
+        # With the FEM lane the build of i+1 runs beside frequency i, and the BEM stage is left as
+        # the part the lane cannot hide: inline it delays that build and contends with its FEM task,
+        # which the sequential model does not see.
+        true, :fem_lane
     else
         model.saving_s > min_saving * model.sequential_s, :model
     end

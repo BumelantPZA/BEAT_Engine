@@ -1123,9 +1123,15 @@ end
             threads=get(kwargs, :threads, 8),
             setting=get(kwargs, :setting, "auto"),
             min_saving=0.10,
+            fem_lane=get(kwargs, :fem_lane, false),
         )
         @test coupled_plan(sawmod).enabled && coupled_plan(sawmod).reason == :model
         @test !coupled_plan(f2b).enabled && coupled_plan(f2b).reason == :model
+        # Under the FEM lane `auto` pipelines whatever the model says, but the guards still hold.
+        @test coupled_plan(f2b; fem_lane=true).enabled && coupled_plan(f2b; fem_lane=true).reason == :fem_lane
+        @test coupled_plan(sawmod; fem_lane=true, available=1500 * 2^20).reason == :memory
+        @test !coupled_plan(sawmod; fem_lane=true, setting="off").enabled
+        @test coupled_plan(sawmod; fem_lane=true, threads=1).reason == :single_thread
         # `auto` pipelines Metal only; the CPU backend's BEM stage is host work too.
         @test coupled_plan(sawmod; backend=:cpu).reason == :backend
         # Two more operator sets must fit in half the free working set.
