@@ -3498,6 +3498,9 @@ function solve_request_impl(request; event_mode=false)
                             sweep_pipeline = start_sweep_assembly_pipeline(
                                 step -> begin
                                     step == 1 && producer_gate !== nothing && wait(producer_gate)
+                                    # A failed or cancelled sweep releases every gate while the build ahead
+                                    # may still be assembling on the device cache: stop instead.
+                                    lane_aborted[] && error("Coupled sweep producer stopped: the sweep was aborted.")
                                     produce_operators(sweep_pipeline_start + step - 1)
                                 end,
                                 length(pipeline_frequencies) - claimed,

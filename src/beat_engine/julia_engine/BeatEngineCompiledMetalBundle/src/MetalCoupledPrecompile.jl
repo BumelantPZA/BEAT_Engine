@@ -569,7 +569,8 @@ function metal_coupled_driver_closure_types()
             bem_mesh=Core.Box, FloatType=Type{Float32}))
         for producer_gate in (Nothing, Base.Event)
             step = produce === nothing ? nothing :
-                find(driver, (; producer_gate, produce_operators=produce, sweep_pipeline_start=Core.Box))
+                find(driver, (; producer_gate, lane_aborted=Threads.Atomic{Bool}, produce_operators=produce,
+                    sweep_pipeline_start=Core.Box))
             task = step === nothing || release === nothing ? nothing :
                 find(BeatEngineCore, (; produce=step, release, stop=Threads.Atomic{Bool}, steps=Int))
             push!(producers, (; produce, step, task))
